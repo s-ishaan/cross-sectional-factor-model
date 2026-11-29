@@ -383,104 +383,102 @@ If WRDS credentials are not supplied, the engine automatically falls back to loc
 
 ### 6.3 Executing the Test Suite
 
-Execute the automated universe engine test suite to verify point-in-time reconstitution, eligibility filters, and delisting mechanics:
+Execute the automated unit and integration test suite covering universe construction, delisting adjustments, feature engineering, purged walk-forward validation, portfolio simulation, performance attribution, and the end-to-end pipeline orchestrator:
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
 
-Expected terminal output:
-```text
-test_daily_membership_and_delisting_drop (test_universe.TestPointInTimeUniverse.test_daily_membership_and_delisting_drop) ... ok
-test_filters_applied_before_ranking (test_universe.TestPointInTimeUniverse.test_filters_applied_before_ranking) ... ok
-test_market_cap_ranking_and_selection (test_universe.TestPointInTimeUniverse.test_market_cap_ranking_and_selection) ... ok
-test_reconstitution_dates (test_universe.TestPointInTimeUniverse.test_reconstitution_dates) ... ok
+### 6.4 Running the End-to-End Pipeline CLI (`main.py`)
 
-----------------------------------------------------------------------
-Ran 4 tests in 0.024s
-
-OK
-```
-
-### 6.4 Running the Walk-Forward Validation Engine
-
-Execute the purged walk-forward cross-validation pipeline across historical CRSP data:
+Execute the full 8-stage quantitative strategy pipeline from raw data ingestion through institutional attribution tear-sheet reporting and artifact serialization:
 
 ```bash
-python3 legacy/ml_arch.py
+# Run on cached CRSP Parquet archive with default institutional cost settings
+python main.py --data raw_crsp_data.parquet --output reports/ --aum 100000000 --splits 5
 ```
 
-Expected terminal execution snippet:
+Available CLI options:
+- `--data`: Path to local CRSP Parquet file or WRDS cache directory (default: `raw_crsp_data.parquet`).
+- `--wrds`: Download fresh CRSP tables via `WRDSFetcher` instead of loading a local archive.
+- `--output`: Directory for exported artifacts (`predictions.parquet`, `weights.parquet`, `daily_performance.csv`, `metrics_summary.json`; default: `reports/`).
+- `--holding-period`: Forward holding horizon and CV purge gap in trading days (default: `5`).
+- `--execution-lag`: Trading-day lag between signal close ($t$) and execution close ($t + \text{lag}$, default: `1`).
+- `--aum`: Portfolio assets under management in USD (default: `100000000`).
+- `--splits`: Number of expanding walk-forward CV folds (default: `5`).
+- `--quantiles`: Quantile bucket count (default: `10` for broad universes, dynamically adjusting to `3` when cross-section $N < 50$).
+- `--weighting-scheme`: Intra-leg allocation rule (`equal` or `rank_weighted`; default: `equal`).
+- `--liquidity-mode`: ADV participation guard behavior (`warn`, `cap`, or `ignore`; default: `warn`).
+
+Sample live CLI output (`python main.py --data raw_crsp_data.parquet`):
 ```text
-Loading data from local Parquet file...
-                    close    return      volume  shares_outstanding
-date       permno                                                  
-2015-01-02 10107    46.76  0.006674  27913852.0           8218000.0
-           11404    66.34  0.004999   1691318.0            292888.0
-           11850    92.83   0.004110  10220410.0           4234529.0
-           14593   109.33 -0.009513  53204828.0           5826419.0
-           22111   104.52 -0.000478   5756961.0           2799110.0
-
-Starting Walk-Forward Cross Validation...
-Fold 1 Information Coefficient (IC): -0.0112
-Fold 2 Information Coefficient (IC): 0.0278
-Fold 3 Information Coefficient (IC): -0.0214
-Fold 4 Information Coefficient (IC): 0.0010
-Fold 5 Information Coefficient (IC): -0.0140
-
---- Walk-Forward CV Results ---
-Mean IC: -0.0036
-IC Std:  0.0173
-ICIR:    -0.2064
+==============================================================================
+      SYSTEMATIC CROSS-SECTIONAL EQUITY ALPHA - INSTITUTIONAL TEAR SHEET      
+==============================================================================
+  Evaluation Window : 2016-07-13 to 2023-12-21 (1875 active days)
+  Cross-Section     : Median N=5 assets/day | Quantiles=3 (L:2 / S:0)
+  Strategy Setup    : Horizon=5D | Lag=1D | Splits=5 | AUM=$100,000,000
+------------------------------------------------------------------------------
+  1. WALK-FORWARD SIGNAL EFFICACY (OUT-OF-FOLD SPEARMAN IC)
+------------------------------------------------------------------------------
+  Mean Daily IC     :     0.0050    IC Std (Daily)  :     0.5496
+  ICIR (Daily)      :     0.0091    Positive IC %   :     40.91%
+  Fold Breakdown    :
+    Fold 1          : Mean IC= -0.0384 | ICIR= -0.0750 | Pos= 38.1% (375d)
+    Fold 2          : Mean IC= -0.0485 | ICIR= -0.0956 | Pos= 34.7% (375d)
+    Fold 3          : Mean IC=  0.0920 | ICIR=  0.1630 | Pos= 47.2% (375d)
+    Fold 4          : Mean IC= -0.0287 | ICIR= -0.0483 | Pos= 40.8% (375d)
+    Fold 5          : Mean IC=  0.0485 | ICIR=  0.0873 | Pos= 43.7% (375d)
+------------------------------------------------------------------------------
+  2. PORTFOLIO PERFORMANCE ATTRIBUTION (GROSS VS. NET)
+------------------------------------------------------------------------------
+  Metric                                      Gross                Net
+  ------------------------------ ------------------ ------------------
+  Cumulative Return                          -3.65%            -69.88%
+  Annualized Return                           0.19%            -15.43%
+  Annualized Volatility                      11.74%             11.79%
+  Sharpe Ratio                                0.016             -1.309
+  Sortino Ratio                               0.023             -1.729
+  Max Drawdown                               25.45%             70.99%
+  Calmar Ratio                                0.007             -0.217
+  Daily Hit Rate                             50.19%             45.65%
+------------------------------------------------------------------------------
+  3. TURNOVER, FRICTION DRAG & LIQUIDITY TELEMETRY
+------------------------------------------------------------------------------
+  Mean Daily Turnover :     20.43%    Annualized Turn :    5149.2%
+  Linear Fee Drag/yr  :   514.9 bps    Market Impact/yr:  1022.0 bps
+  Short Borrow Drag/yr:    25.0 bps    Total Cost Drag :  1561.9 bps
+  ADV Limit Breaches  :       1763    Max Participation:    54.00%
+------------------------------------------------------------------------------
+  4. ALPHALENS MULTI-HORIZON IC
+------------------------------------------------------------------------------
+  1D: 0.0161 | 5D: 0.0106 | 10D: 0.0069
+------------------------------------------------------------------------------
+  5. EXPORTED ARTIFACTS
+------------------------------------------------------------------------------
+  predictions       : reports/predictions.parquet
+  weights           : reports/weights.parquet
+  daily_performance : reports/daily_performance.csv
+  metrics_summary   : reports/metrics_summary.json
+==============================================================================
 ```
 
-### 6.5 Running Synthetic Pipeline Verification
+### 6.5 Programmatic Python API
 
-To verify feature generation, target calculation, and purged CV logic independently of external database connections:
-
-```bash
-python3 legacy/dummy_run.py
-```
-
-Expected terminal execution snippet:
-```text
-1. Generating Synthetic Data...
-2. Engineering Target (T+1 to T+6 Forward Return)...
-3. Running Walk-Forward CV...
-Fold 1 complete. Generated 1290 predictions.
-Fold 2 complete. Generated 1290 predictions.
-Fold 3 complete. Generated 1290 predictions.
-Pipeline Dry Run Successful! No crashes.
-```
-
-### 6.6 Programmatic Python API
-
-To instantiate the point-in-time universe engine directly within custom quantitative workflows:
+To execute the full pipeline programmatically or instantiate individual subsystems:
 
 ```python
-import pandas as pd
-from src.data.universe import PointInTimeUniverse
-from src.data.wrds_fetcher import WRDSFetcher
+from src.pipeline import PipelineConfig, SystematicTradingPipeline
 
-# 1. Ingest raw CRSP panels from WRDS or local Parquet cache
-fetcher = WRDSFetcher(output_dir="data/raw")
-df_dsf = fetcher.fetch_dsf(start_date="2014-01-01", end_date="2024-12-31")
-df_stocknames = fetcher.fetch_stocknames()
-
-# 2. Instantiate Point-in-Time Universe Engine
-universe_engine = PointInTimeUniverse(
-    df_dsf=df_dsf,
-    df_stocknames=df_stocknames,
-    target_size=500,
-    min_price=5.0,
-    min_history_days=252
+config = PipelineConfig(
+    data_path="raw_crsp_data.parquet",
+    holding_period=5,
+    n_splits=5,
+    aum=100_000_000.0,
+    output_dir="reports/",
 )
-
-# 3. Generate annual December reconstitution constituents
-annual_constituents = universe_engine.build_annual_constituents()
-print(f"Constructed {len(annual_constituents)} annual reconstitution cohorts.")
-
-# 4. Generate point-in-time daily membership panel
-daily_membership = universe_engine.get_daily_membership(start_year=2015, end_year=2024)
-print(f"Generated daily point-in-time panel with shape: {daily_membership.shape}")
+results = SystematicTradingPipeline(config).run()
+print(results["attribution"]["summary_table"])
 ```
+
+Legacy research scripts remain archived under `legacy/` (`legacy/ml_arch.py`, `legacy/dummy_run.py`).

@@ -32,6 +32,7 @@ Thumbs.db
 *.log
 data/raw/
 data/processed/
+reports/
 
 # Jupyter Notebook checkpoints
 .ipynb_checkpoints/
