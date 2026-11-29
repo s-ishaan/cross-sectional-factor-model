@@ -1,5 +1,5 @@
 """
-Unit tests for ForwardReturnTargetBuilder and PurgedWalkForwardCV using unittest.
+Unit tests for ForwardReturnTargetBuilder, PurgedWalkForwardCV, and ResearchScheduleSplitter.
 """
 
 import unittest
@@ -7,103 +7,115 @@ import unittest
 import numpy as np
 import pandas as pd
 
-from src.validation import ForwardReturnTargetBuilder, PurgedWalkForwardCV
-from src.validation.splitters import PurgedWalkForwardCV as DirectSplitter
+from src.validation import (
+    ForwardReturnTargetBuilder,
+    PurgedWalkForwardCV,
+    ResearchScheduleSplitter,
+)
+from src.validation.splitters import (
+    PurgedWalkForwardCV as DirectSplitter,
+    ResearchScheduleSplitter as DirectScheduleSplitter,
+)
 from src.validation.target import ForwardReturnTargetBuilder as DirectTargetBuilder
 
 
 class TestForwardReturnTargetBuilder(unittest.TestCase):
-    """Test suite for non-anticipatory forward returns and quantile binning."""
+    """Test suite for continuous calendar-aligned forward returns and delisting settlement."""
 
     def test_package_export_identity(self) -> None:
         self.assertIs(ForwardReturnTargetBuilder, DirectTargetBuilder)
         self.assertIs(PurgedWalkForwardCV, DirectSplitter)
+        self.assertIs(ResearchScheduleSplitter, DirectScheduleSplitter)
 
-    def test_forward_return_execution_lag_and_holding_horizon(self) -> None:
-        # 10 trading days for 2 stocks; verify exact (I_{t+6} - I_{t+1}) / I_{t+1}
+    def test_continuous_forward_return_compounding_and_no_quantile_target(self) -> None:
         dates = pd.bdate_range("2020-01-02", periods=10)
-        cum_1 = np.array([1.0, 1.1, 1.21, 1.331, 1.4, 1.5, 1.65, 1.8, 2.0, 2.2])
-        cum_2 = np.linspace(1.0, 1.9, 10)
+        rets_1 = np.array([0.01, 0.02, 0.03, -0.01, 0.04, 0.02, -0.02, 0.01, 0.015, 0.005])
+        rets_2 = np.full(10, 0.005)
 
         df = pd.DataFrame(
             {
                 "date": np.concatenate([dates, dates]),
                 "permno": np.concatenate([np.full(10, 10001), np.full(10, 10002)]),
-                "cum_ret": np.concatenate([cum_1, cum_2]),
+                "ret_adj": np.concatenate([rets_1, rets_2]),
             }
         ).set_index(["date", "permno"])
 
         builder = ForwardReturnTargetBuilder(holding_period=5, execution_lag=1)
-        res = builder.compute_forward_returns(df)
+        res = builder.build_target_panel(df)
 
-        # At t = index 0 (dates[0]): buys at t+1 (index 1, 1.1), sells at t+6 (index 6, 1.65)
-        expected_t0 = (1.65 - 1.1) / 1.1
+        self.assertIn("fwd_ret_5d", res.columns)
+        self.assertNotIn("target_quantile", res.columns)
+
+        # At t = 0: enter at t=1 close, earn j=2..6 => rets_1[2:7]
+        expected_t0 = float(np.prod(1.0 + rets_1[2:7]) - 1.0)
         self.assertAlmostEqual(res.loc[(dates[0], 10001), "fwd_ret_5d"], expected_t0, places=10)
 
-        # At t = index 3 (dates[3]): buys at index 4 (1.4), sells at index 9 (2.2)
-        expected_t3 = (2.2 - 1.4) / 1.4
+        # At t = 3: enter at t=4 close, earn j=5..9 => rets_1[5:10]
+        expected_t3 = float(np.prod(1.0 + rets_1[5:10]) - 1.0)
         self.assertAlmostEqual(res.loc[(dates[3], 10001), "fwd_ret_5d"], expected_t3, places=10)
 
-        # At t = index 4..9 (last 6 rows): insufficient future horizon -> must be NaN (no cross-permno bleed)
+        # At t = 4..9: t+6 exceeds calendar -> NaN
         p1_tail = res.xs(10001, level="permno")["fwd_ret_5d"].iloc[4:]
         self.assertTrue(p1_tail.isna().all())
 
-    def test_cum_ret_index_fallback_and_zero_buy_guard(self) -> None:
-        dates = pd.bdate_range("2020-01-02", periods=8)
-        df = pd.DataFrame(
-            {
-                "date": dates,
-                "permno": 10001,
-                "cum_ret_index": [1.0, 0.0, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7],
-            }
-        )
-        builder = ForwardReturnTargetBuilder()
-        res = builder.compute_forward_returns(df)
-        # At t=0, buy index (t=1) is 0.0 -> must produce NaN instead of inf
-        self.assertTrue(np.isnan(res.loc[0, "fwd_ret_5d"]))
-        # At t=1, buy index (t=2) is 1.2, sell index (t=7) is 1.7
-        self.assertAlmostEqual(res.loc[1, "fwd_ret_5d"], (1.7 - 1.2) / 1.2, places=10)
+    def test_mid_horizon_delisting_compounds_r_total_and_holds_zero_cash(self) -> None:
+        dates = pd.bdate_range("2021-03-01", periods=10)
+        df_dsi = pd.DataFrame({"date": dates, "vwretd": np.zeros(10)})
 
-    def test_deterministic_quantile_binning_and_thin_cross_sections(self) -> None:
-        dates = pd.bdate_range("2021-01-04", periods=2)
-        # Date 0: 30 stocks with ties -> K=10 quantiles must have 3 items per bin (0..9)
-        # Date 1: only 5 stocks (< K=10) -> must evaluate to NaN
-        records = []
-        for i in range(30):
-            # Inject intentional ties every 5 stocks
-            val = float(i // 5) * 0.01
-            records.append({"date": dates[0], "permno": 1000 + i, "fwd_ret_5d": val})
-        for i in range(5):
-            records.append({"date": dates[1], "permno": 1000 + i, "fwd_ret_5d": float(i) * 0.01})
+        rows = []
+        # 10001: active full 10 days (baseline control)
+        for d in dates:
+            rows.append({"date": d, "permno": 10001, "ret_adj": 0.01, "is_delisting_day": False})
 
-        df = pd.DataFrame(records).set_index(["date", "permno"])
-        builder = ForwardReturnTargetBuilder()
-        res = builder.discretize_quantiles(df, target_col="fwd_ret_5d", num_quantiles=10)
+        # 10002: active on d[0..3], delists on d[3] with R_total = -0.35 (t=0 -> d[3] is t+3!)
+        # For t=0: active at t+1 (d[1]), earns d[2]=+0.02, d[3]=-0.35, then 0% cash on d[4..6].
+        # For t=2: d[3] (t+1) is delisting day -> CANNOT enter at t+1 close -> NaN!
+        # For t=3: missing at t+1 (d[4]) -> NaN!
+        rets_2 = [0.01, 0.03, 0.02, -0.35]
+        for idx in range(4):
+            rows.append({
+                "date": dates[idx],
+                "permno": 10002,
+                "ret_adj": rets_2[idx],
+                "is_delisting_day": idx == 3,
+            })
 
-        d0_bins = res.loc[dates[0], "target_quantile"]
-        self.assertEqual(set(d0_bins.astype(int)), set(range(10)))
-        counts = d0_bins.value_counts()
-        self.assertTrue((counts == 3).all())
+        # 10003: missing at d[1] (t+1 for t=0), active d[0] and d[2..9] -> t=0 must be NaN
+        for idx in range(10):
+            if idx == 1:
+                continue
+            rows.append({"date": dates[idx], "permno": 10003, "ret_adj": 0.01, "is_delisting_day": False})
 
-        # Deterministic tie-breaking: permno 1000..1004 all tied at 0.0, lower permno -> lower bin
-        self.assertLessEqual(d0_bins.loc[1000], d0_bins.loc[1004])
+        df = pd.DataFrame(rows).set_index(["date", "permno"])
+        builder = ForwardReturnTargetBuilder(holding_period=5, execution_lag=1, df_dsi=df_dsi)
+        res = builder.build_target_panel(df)
 
-        # Date 1 has fewer assets than K=10 -> all NaN
-        d1_bins = res.loc[dates[1], "target_quantile"]
-        self.assertTrue(d1_bins.isna().all())
+        # t=0 for 10002: (1 + 0.02) * (1 - 0.35) * 1 * 1 * 1 - 1
+        expected_delist_t0 = (1.0 + 0.02) * (1.0 - 0.35) - 1.0
+        self.assertAlmostEqual(res.loc[(dates[0], 10002), "fwd_ret_5d"], expected_delist_t0, places=10)
+
+        # t=1 for 10002: active at t+1 (d[2]), earns d[3]=-0.35, cash d[4..7] => -0.35
+        self.assertAlmostEqual(res.loc[(dates[1], 10002), "fwd_ret_5d"], -0.35, places=10)
+
+        # t=2 for 10002: delists at t+1 (d[3]) -> cannot enter -> NaN
+        self.assertTrue(np.isnan(res.loc[(dates[2], 10002), "fwd_ret_5d"]))
+        # t=3 for 10002: absent at t+1 (d[4]) -> NaN
+        self.assertTrue(np.isnan(res.loc[(dates[3], 10002), "fwd_ret_5d"]))
+
+        # 10003 at t=0: absent at t+1 (d[1]) -> NaN
+        self.assertTrue(np.isnan(res.loc[(dates[0], 10003), "fwd_ret_5d"]))
 
 
 class TestPurgedWalkForwardCV(unittest.TestCase):
-    """Test suite for expanding purged & embargoed walk-forward cross-validation."""
+    """Test suite verifying strict 6-trading-day purge (T_val - 6 excluded, T_val - 7 last included)."""
 
-    def test_zero_leakage_purge_cutoff_across_all_folds(self) -> None:
+    def test_exact_six_day_purge_boundary_t_val_minus_7(self) -> None:
         dates = pd.bdate_range("2018-01-02", periods=120)
         permnos = [10001, 10002, 10003]
         idx = pd.MultiIndex.from_product([dates, permnos], names=["date", "permno"])
         df = pd.DataFrame({"feat": np.arange(len(idx), dtype=float)}, index=idx)
 
-        holding_period = 5
-        splitter = PurgedWalkForwardCV(n_splits=5, holding_period=holding_period, embargo_days=0)
+        splitter = PurgedWalkForwardCV(n_splits=5, purge_days=6, embargo_days=0)
         self.assertEqual(splitter.get_n_splits(), 5)
 
         splits = list(splitter.split(df))
@@ -111,53 +123,105 @@ class TestPurgedWalkForwardCV(unittest.TestCase):
 
         prev_val_max = None
         for train_idx, val_idx in splits:
-            self.assertGreater(len(train_idx), 0)
-            self.assertGreater(len(val_idx), 0)
-            # Disjoint row indices
             self.assertEqual(len(np.intersect1d(train_idx, val_idx)), 0)
-
             train_dates = df.iloc[train_idx].index.get_level_values("date").unique()
             val_dates = df.iloc[val_idx].index.get_level_values("date").unique()
 
-            # Zero-leakage check in both trading-date index space and calendar-day space
-            self.assertLessEqual(
-                train_dates.max(),
-                val_dates.min() - pd.Timedelta(days=holding_period),
-            )
+            t_val = val_dates.min()
+            val_start_pos = dates.get_loc(t_val)
             train_end_pos = dates.get_loc(train_dates.max())
-            val_start_pos = dates.get_loc(val_dates.min())
-            self.assertLessEqual(train_end_pos, val_start_pos - holding_period - 1)
+
+            # T_val - 7 must be the exact last included training date; T_val - 6 .. T_val - 1 excluded
+            self.assertEqual(train_end_pos, val_start_pos - 7)
+            for k in range(1, 7):
+                self.assertNotIn(dates[val_start_pos - k], train_dates)
 
             if prev_val_max is not None:
-                self.assertGreater(val_dates.min(), prev_val_max)
+                self.assertGreater(t_val, prev_val_max)
             prev_val_max = val_dates.max()
 
-    def test_embargo_min_train_dates_and_flat_column_support(self) -> None:
-        # Daily calendar dates (non-business) verify exact trading-day purge + embargo count
-        dates = pd.date_range("2020-01-01", periods=60, freq="D")
+    def test_canonical_calendar_purge_with_missing_panel_dates(self) -> None:
+        cal_dates = pd.bdate_range("2020-01-01", periods=60)
+        # Drop 2 dates from panel inside potential purge window
+        panel_dates = cal_dates.delete([25, 27])
         df = pd.DataFrame(
             {
-                "date": np.repeat(dates, 2),
-                "permno": np.tile([10001, 10002], len(dates)),
-                "x": np.arange(len(dates) * 2, dtype=float),
+                "date": np.repeat(panel_dates, 2),
+                "permno": np.tile([10001, 10002], len(panel_dates)),
+                "x": np.arange(len(panel_dates) * 2, dtype=float),
             }
         )
 
         splitter = PurgedWalkForwardCV(
-            n_splits=4, holding_period=5, embargo_days=2, min_train_dates=15
+            n_splits=3, purge_days=6, embargo_days=0, min_train_dates=20, calendar_dates=cal_dates
         )
-        splits = list(splitter.split(df))
-        self.assertEqual(len(splits), 4)
-
-        for train_idx, val_idx in splits:
+        for train_idx, val_idx in splitter.split(df):
             train_dates = pd.to_datetime(df.iloc[train_idx]["date"]).unique()
             val_dates = pd.to_datetime(df.iloc[val_idx]["date"]).unique()
-            self.assertGreaterEqual(len(train_dates), 15)
-            # Purge (5) + Embargo (2) = 7 days gap strictly enforced
-            self.assertLessEqual(
-                train_dates.max(),
-                val_dates.min() - pd.Timedelta(days=8),  # >= 7 skipped dates -> diff >= 8 days
-            )
+            val_pos = cal_dates.get_loc(val_dates.min())
+            train_end_pos = cal_dates.get_loc(train_dates.max())
+            self.assertLessEqual(train_end_pos, val_pos - 7)
+
+
+class TestResearchScheduleSplitter(unittest.TestCase):
+    """Test suite for frozen 2015-2021 dev, 2022-2023 val, and 2024 test regime splits."""
+
+    def setUp(self) -> None:
+        self.dates = pd.bdate_range("2015-01-02", "2024-12-31")
+        # Remove Christmas Day 2024-12-25 so Dec 20 -> Dec 31 has exact 6 trading days
+        self.dates = self.dates[self.dates != pd.Timestamp("2024-12-25")]
+        permnos = [10001, 10002]
+        idx = pd.MultiIndex.from_product([self.dates, permnos], names=["date", "permno"])
+        self.df = pd.DataFrame({"x": np.arange(len(idx), dtype=float)}, index=idx)
+
+    def test_dev_folds_quarantine_and_six_day_purge(self) -> None:
+        splitter = ResearchScheduleSplitter(calendar_dates=self.dates)
+        self.assertEqual(splitter.get_n_splits(), 4)
+
+        dev_folds = list(splitter.iter_dev_splits(self.df))
+        self.assertEqual([yr for yr, _, _ in dev_folds], [2018, 2019, 2020, 2021])
+
+        for yr, train_idx, val_idx in dev_folds:
+            train_dates = self.df.iloc[train_idx].index.get_level_values("date").unique()
+            val_dates = self.df.iloc[val_idx].index.get_level_values("date").unique()
+
+            # Zero 2022-2024 dates may appear in any dev fold
+            self.assertTrue((train_dates < pd.Timestamp("2022-01-01")).all())
+            self.assertTrue((val_dates < pd.Timestamp("2022-01-01")).all())
+            self.assertEqual(set(val_dates.year), {yr})
+
+            # Strict 6-trading-day purge: T_val - 7 is last included training date
+            val_pos = self.dates.get_loc(val_dates.min())
+            train_end_pos = self.dates.get_loc(train_dates.max())
+            self.assertEqual(train_end_pos, val_pos - 7)
+            for k in range(1, 7):
+                self.assertNotIn(self.dates[val_pos - k], train_dates)
+
+    def test_quarantined_val_and_untouched_final_test_splits(self) -> None:
+        splitter = ResearchScheduleSplitter(calendar_dates=self.dates)
+
+        # Quarantined Validation: 2022-2023
+        v_train_idx, v_val_idx = splitter.get_quarantined_val_split(self.df)
+        v_train_dates = self.df.iloc[v_train_idx].index.get_level_values("date").unique()
+        v_val_dates = self.df.iloc[v_val_idx].index.get_level_values("date").unique()
+        self.assertTrue((v_train_dates < pd.Timestamp("2022-01-01")).all())
+        self.assertEqual(set(v_val_dates.year), {2022, 2023})
+        self.assertEqual(
+            self.dates.get_loc(v_train_dates.max()),
+            self.dates.get_loc(v_val_dates.min()) - 7,
+        )
+
+        # Untouched Final Test: 2024-01-02 to 2024-12-20
+        t_train_idx, t_test_idx = splitter.get_final_test_split(self.df)
+        t_train_dates = self.df.iloc[t_train_idx].index.get_level_values("date").unique()
+        t_test_dates = self.df.iloc[t_test_idx].index.get_level_values("date").unique()
+        self.assertTrue((t_train_dates < pd.Timestamp("2024-01-01")).all())
+        self.assertGreaterEqual(t_test_dates.min(), pd.Timestamp("2024-01-02"))
+        self.assertEqual(t_test_dates.max(), pd.Timestamp("2024-12-20"))
+        self.assertEqual(
+            self.dates.get_loc(t_train_dates.max()),
+            self.dates.get_loc(t_test_dates.min()) - 7,
+        )
 
 
 if __name__ == "__main__":

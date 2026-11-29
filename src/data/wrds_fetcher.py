@@ -144,7 +144,7 @@ class WRDSFetcher:
         end_date: str = DEFAULT_END_DATE,
         force_reload: bool = False,
     ) -> pd.DataFrame:
-        """Extract crsp.dsi daily index return table (Value-Weighted and S&P 500).
+        """Extract crsp.dsi daily index return table (including Value-Weighted vwretd).
 
         Args:
             start_date: Start date string (YYYY-MM-DD).
@@ -152,7 +152,7 @@ class WRDSFetcher:
             force_reload: If True, queries WRDS regardless of local cache.
 
         Returns:
-            DataFrame containing daily market benchmark returns.
+            DataFrame containing daily market benchmark returns (vwretd, vwretx, ewretd, ewretx).
         """
         file_path = self.output_dir / "crsp_dsi.parquet"
         if file_path.exists() and not force_reload:
@@ -164,9 +164,7 @@ class WRDSFetcher:
                 vwretd,
                 vwretx,
                 ewretd,
-                ewretx,
-                sprtrn,
-                spindx
+                ewretx
             FROM crsp.dsi
             WHERE date >= '{start_date}' AND date <= '{end_date}'
             ORDER BY date;
@@ -177,10 +175,49 @@ class WRDSFetcher:
         finally:
             db.close()
 
-        for col in ["vwretd", "vwretx", "ewretd", "ewretx", "sprtrn", "spindx"]:
+        for col in ["vwretd", "vwretx", "ewretd", "ewretx"]:
             if col in df.columns:
                 df[col] = pd.to_numeric(df[col], errors="coerce")
 
+        df.to_parquet(file_path, index=False)
+        return df
+
+    def fetch_ff_factors(
+        self,
+        start_date: str = DEFAULT_START_DATE,
+        end_date: str = DEFAULT_END_DATE,
+        force_reload: bool = False,
+    ) -> pd.DataFrame:
+        """Extract ff.factors_daily risk-free rate (rf) and Fama-French daily factors.
+
+        Args:
+            start_date: Start date string (YYYY-MM-DD).
+            end_date: End date string (YYYY-MM-DD).
+            force_reload: If True, queries WRDS regardless of local cache.
+
+        Returns:
+            DataFrame containing ['date', 'rf'] (and factor columns when available).
+        """
+        file_path = self.output_dir / "ff_factors_daily.parquet"
+        if file_path.exists() and not force_reload:
+            return pd.read_parquet(file_path)
+
+        query = f"""
+            SELECT
+                date,
+                rf
+            FROM ff.factors_daily
+            WHERE date >= '{start_date}' AND date <= '{end_date}'
+            ORDER BY date;
+        """
+        db = self._get_connection()
+        try:
+            df = db.raw_sql(query, date_cols=["date"])
+        finally:
+            db.close()
+
+        df["date"] = pd.to_datetime(df["date"]).astype("datetime64[ns]")
+        df["rf"] = pd.to_numeric(df["rf"], errors="coerce").astype("float64")
         df.to_parquet(file_path, index=False)
         return df
 
@@ -270,15 +307,17 @@ class WRDSFetcher:
         end_date: str = DEFAULT_END_DATE,
         force_reload: bool = False,
     ) -> dict[str, pd.DataFrame]:
-        """Fetch all required CRSP tables and return as a dictionary of DataFrames."""
-        print(f"Ingesting CRSP tables from WRDS ({start_date} to {end_date})...")
+        """Fetch all required CRSP and Fama-French tables and return as a dict of DataFrames."""
+        print(f"Ingesting CRSP and FF tables from WRDS ({start_date} to {end_date})...")
         stocknames = self.fetch_stocknames(force_reload=force_reload)
         dsedelist = self.fetch_dsedelist(start_date=start_date, end_date=end_date, force_reload=force_reload)
         dsi = self.fetch_dsi(start_date=start_date, end_date=end_date, force_reload=force_reload)
+        ff_factors = self.fetch_ff_factors(start_date=start_date, end_date=end_date, force_reload=force_reload)
         dsf = self.fetch_dsf(start_date=start_date, end_date=end_date, force_reload=force_reload)
         return {
             "stocknames": stocknames,
             "dsedelist": dsedelist,
             "dsi": dsi,
+            "ff_factors": ff_factors,
             "dsf": dsf,
         }
