@@ -366,11 +366,17 @@ class SystematicTradingPipeline:
             active_idx = membership.index[membership["in_universe"].astype(bool)]
             df_indexed = df_dsf.set_index(["date", "permno"]).sort_index()
             market_panel = df_indexed.loc[df_indexed.index.intersection(active_idx)].sort_index()
+            univ_permnos = market_panel.index.get_level_values("permno").unique()
+            history_panel = df_indexed.loc[
+                df_indexed.index.get_level_values("permno").isin(univ_permnos)
+            ].sort_index()
         else:
             market_panel = df_dsf.set_index(["date", "permno"]).sort_index()
+            history_panel = market_panel
 
         return {
             "market_panel": market_panel,
+            "history_panel": history_panel,
             "dsi": df_dsi,
             "ff_factors": df_ff,
             "delisting_unresolved_log": unresolved_log,
@@ -380,8 +386,9 @@ class SystematicTradingPipeline:
         self,
         market_panel: pd.DataFrame,
         df_dsi: Optional[pd.DataFrame] = None,
+        history_panel: Optional[pd.DataFrame] = None,
     ) -> pd.DataFrame:
-        """Step 2: Engineer the exact 5 factors with MAD winsorization, Z-score, and imputation."""
+        """Step 2: Engineer exact 5 factors using pre-PIT warm-up history, then PIT MAD + Z-score."""
         feature_engine = CrossSectionalFeatureEngine(
             ret_col="ret_adj",
             prc_col="prc",
@@ -393,21 +400,45 @@ class SystematicTradingPipeline:
             lower_q=self.config.winsor_quantiles[0],
             upper_q=self.config.winsor_quantiles[1],
         )
-        return feature_engine.generate_feature_panel(market_panel, df_dsi=df_dsi)
+        if history_panel is None:
+            return feature_engine.generate_feature_panel(market_panel, df_dsi=df_dsi)
+
+        raw_hist = feature_engine.compute_raw_factors(history_panel, df_dsi=df_dsi)
+        raw_pit = raw_hist.loc[raw_hist.index.intersection(market_panel.index)].sort_index()
+        factor_cols = list(feature_engine.RAW_FACTOR_COLS)
+        wins_pit = feature_engine.winsorize_cross_section(raw_pit, factor_cols=factor_cols)
+        std_pit = feature_engine.standardize_cross_section(
+            wins_pit,
+            factor_cols=factor_cols,
+            impute_missing=True,
+            add_missing_indicators=True,
+        )
+        for col in factor_cols:
+            raw_pit[f"{col}_z"] = std_pit[f"{col}_z"]
+            raw_pit[f"{col}_missing"] = std_pit[f"{col}_missing"]
+        return raw_pit
 
     def build_targets(
         self,
         feature_panel: pd.DataFrame,
         df_dsi: Optional[pd.DataFrame] = None,
+        history_panel: Optional[pd.DataFrame] = None,
     ) -> pd.DataFrame:
-        """Step 3: Construct continuous calendar-aligned forward return targets (t+1 -> t+6)."""
+        """Step 3: Construct continuous calendar-aligned forward targets (t+1 -> t+6)."""
         target_builder = ForwardReturnTargetBuilder(
             holding_period=self.config.holding_period,
             execution_lag=self.config.execution_lag,
             ret_col="ret_adj",
             df_dsi=df_dsi,
         )
-        return target_builder.build_target_panel(feature_panel)
+        if history_panel is None:
+            return target_builder.build_target_panel(feature_panel)
+
+        target_hist = target_builder.build_target_panel(history_panel)
+        target_col = f"fwd_ret_{self.config.holding_period}d"
+        out = feature_panel.copy()
+        out[target_col] = target_hist[target_col].reindex(out.index)
+        return out
 
     @staticmethod
     def _align_signals_for_execution(
@@ -491,6 +522,7 @@ class SystematicTradingPipeline:
         self,
         preds_df: pd.DataFrame,
         market_panel: pd.DataFrame,
+        returns_panel: pd.DataFrame,
         market_dates: pd.DatetimeIndex,
         mode: str,
         rf_series: Optional[pd.DataFrame],
@@ -498,7 +530,7 @@ class SystematicTradingPipeline:
         """Allocate signals (t -> t+1 close), run 5-cohort simulator, and attribute excess returns."""
         exec_signals = self._align_signals_for_execution(
             preds_df=preds_df,
-            market_panel=market_panel,
+            market_panel=returns_panel,
             execution_lag=self.config.execution_lag,
             market_dates=market_dates,
         )
@@ -526,7 +558,7 @@ class SystematicTradingPipeline:
         )
         sim_out = simulator.run(
             weights=weights_panel,
-            returns=market_panel,
+            returns=returns_panel,
             daily_volatility=market_panel if (self.config.use_market_impact and "vol_63d" in market_panel.columns) else None,
             adv=None,
             weight_col="weight",
@@ -561,12 +593,59 @@ class SystematicTradingPipeline:
             "realized_gross_returns": realized_gross,
         }
 
+    @staticmethod
+    def _compute_pit_cap_weighted_returns(
+        target_panel: pd.DataFrame,
+        history_panel: pd.DataFrame,
+    ) -> pd.DataFrame:
+        """Compute PIT Top-500 cap-weighted returns using lagged caps from history_panel."""
+        if history_panel is None or history_panel.empty:
+            return CapWeightedUniverseBenchmark().compute_returns(target_panel)
+
+        cal_dates = pd.DatetimeIndex(np.sort(history_panel.index.get_level_values("date").unique()))
+        permnos = pd.Index(np.sort(history_panel.index.get_level_values("permno").unique()), name="permno")
+
+        prc = pd.to_numeric(history_panel["prc"], errors="coerce").abs().astype("float64")
+        shrout = pd.to_numeric(history_panel["shrout"], errors="coerce").astype("float64")
+        ret = pd.to_numeric(history_panel["ret_adj"], errors="coerce").astype("float64")
+        mkt_cap = (prc * shrout.where(shrout > 0.0) * 1000.0).astype("float64")
+
+        cap_wide = mkt_cap.unstack(level="permno").reindex(index=cal_dates, columns=permnos)
+        ret_wide = ret.unstack(level="permno").reindex(index=cal_dates, columns=permnos)
+
+        in_pit = pd.Series(True, index=target_panel.index, dtype="bool")
+        pit_wide = (
+            in_pit.unstack(level="permno")
+            .reindex(index=cal_dates, columns=permnos)
+            .fillna(False)
+        )
+
+        lag_cap = cap_wide.shift(1)
+        valid = pit_wide & lag_cap.notna() & (lag_cap > 0.0) & ret_wide.notna()
+        lag_cap_valid = lag_cap.where(valid, 0.0)
+        total_cap = lag_cap_valid.sum(axis=1)
+        n_constituents = valid.sum(axis=1)
+        weighted_ret = (lag_cap_valid * ret_wide.where(valid, 0.0)).sum(axis=1)
+        cap_ret = weighted_ret / total_cap.where(total_cap > 0.0)
+
+        out = pd.DataFrame(
+            {
+                "cap_weighted_return": cap_ret.astype("float64"),
+                "n_constituents": n_constituents.astype("int64"),
+                "total_lagged_mkt_cap": total_cap.astype("float64"),
+            },
+            index=cal_dates,
+        )
+        out.index.name = "date"
+        return out.dropna(subset=["cap_weighted_return"])
+
     def _evaluate_regime(
         self,
         regime_name: str,
         regime_dates: pd.DatetimeIndex,
         model_preds: dict[str, pd.DataFrame],
         target_panel: pd.DataFrame,
+        returns_panel: pd.DataFrame,
         market_dates: pd.DatetimeIndex,
         rf_series: Optional[pd.DataFrame],
     ) -> dict[str, Any]:
@@ -574,7 +653,7 @@ class SystematicTradingPipeline:
         regime_start = pd.Timestamp(regime_dates.min())
         regime_end = pd.Timestamp(regime_dates.max())
         # Cap-weighted benchmark covers return realization dates following regime entry
-        cw_full = CapWeightedUniverseBenchmark().compute_returns(target_panel)
+        cw_full = self._compute_pit_cap_weighted_returns(target_panel, returns_panel)
         cw_regime = cw_full.loc[
             (cw_full.index >= regime_start) & (cw_full.index <= market_dates[-1])
         ]
@@ -591,6 +670,7 @@ class SystematicTradingPipeline:
             strat_outputs[key] = self._simulate_strategy(
                 preds_df=model_preds[pred_key],
                 market_panel=target_panel,
+                returns_panel=returns_panel,
                 market_dates=market_dates,
                 mode=mode,
                 rf_series=rf_series,
@@ -739,17 +819,32 @@ class SystematicTradingPipeline:
                 "lgbm_best_params": results["tuning"]["lgbm"]["best_params"],
                 "lgbm_best_n_estimators": results["tuning"]["lgbm"]["best_n_estimators"],
                 "lgbm_dev_mean_ic": results["tuning"]["lgbm"]["best_ic_summary"]["mean_ic"],
+                "lgbm_dev_fold_metrics": results["tuning"]["lgbm"]["best_ic_summary"].get("fold_metrics"),
+                "lgbm_dev_leaf_diagnostics": results["tuning"]["lgbm"].get("leaf_diagnostics"),
+                "lgbm_tuning_results": results["tuning"]["lgbm"].get("tuning_results"),
                 "ridge_best_alpha": results["tuning"]["ridge"]["best_alpha"],
                 "ridge_dev_mean_ic": results["tuning"]["ridge"]["best_ic_summary"]["mean_ic"],
+                "ridge_dev_fold_metrics": results["tuning"]["ridge"]["best_ic_summary"].get("fold_metrics"),
             },
             "validation": {
                 "start_date": val_res["start_date"],
                 "end_date": val_res["end_date"],
                 "fdr_table": val_res["fdr_table"],
                 "bootstrap": val_res["bootstrap"]["summary_table"],
+                "ic_summaries": {
+                    k: {
+                        m: v[m]
+                        for m in ("mean_ic", "std_ic", "icir", "positive_ic_ratio", "n_valid_dates")
+                    }
+                    for k, v in val_res["ic_summaries"].items()
+                },
                 "cap_weighted_net": val_res["cap_weighted_benchmark"]["attribution"]["net"],
                 "strategy_net": {
                     k: v["attribution"]["net"] for k, v in val_res["strategies"].items()
+                },
+                "strategy_cost_decomposition": {
+                    k: v["attribution"]["cost_decomposition"]
+                    for k, v in val_res["strategies"].items()
                 },
             },
             "final_test": (
@@ -820,27 +915,32 @@ class SystematicTradingPipeline:
         logger.info("[Step 1/7] Ingesting CRSP/FF tables, delisting adjustments, and PIT Top-500...")
         ingested = self.ingest_and_adjust(raw_data=raw_data)
         market_panel = ingested["market_panel"]
+        history_panel = ingested["history_panel"]
         df_dsi = ingested["dsi"]
         df_ff = ingested["ff_factors"]
 
-        logger.info("[Step 2/7] Engineering exact 5-factor panel with MAD winsorization & Z-scoring...")
-        feature_panel = self.engineer_features(market_panel, df_dsi=df_dsi)
+        logger.info("[Step 2/7] Engineering exact 5-factor panel with pre-PIT warm-up, MAD & Z-scoring...")
+        feature_panel = self.engineer_features(
+            market_panel, df_dsi=df_dsi, history_panel=history_panel
+        )
 
         logger.info("[Step 3/7] Building continuous calendar-aligned forward targets (t+1 -> t+6)...")
-        target_panel = self.build_targets(feature_panel, df_dsi=df_dsi)
+        target_panel = self.build_targets(
+            feature_panel, df_dsi=df_dsi, history_panel=history_panel
+        )
 
         if df_dsi is not None and not df_dsi.empty and "date" in df_dsi.columns:
             market_dates = pd.DatetimeIndex(
                 np.sort(
                     np.union1d(
                         pd.to_datetime(df_dsi["date"].dropna().unique()).to_numpy(),
-                        pd.to_datetime(target_panel.index.get_level_values("date").unique()).to_numpy(),
+                        pd.to_datetime(history_panel.index.get_level_values("date").unique()).to_numpy(),
                     )
                 )
             )
         else:
             market_dates = pd.DatetimeIndex(
-                np.sort(target_panel.index.get_level_values("date").unique())
+                np.sort(history_panel.index.get_level_values("date").unique())
             )
 
         splitter = ResearchScheduleSplitter(
@@ -900,6 +1000,7 @@ class SystematicTradingPipeline:
             regime_dates=val_dates,
             model_preds=val_model_preds,
             target_panel=target_panel,
+            returns_panel=history_panel,
             market_dates=market_dates,
             rf_series=df_ff,
         )
@@ -946,6 +1047,7 @@ class SystematicTradingPipeline:
                 regime_dates=test_dates,
                 model_preds=test_model_preds,
                 target_panel=target_panel,
+                returns_panel=history_panel,
                 market_dates=market_dates,
                 rf_series=df_ff,
             )

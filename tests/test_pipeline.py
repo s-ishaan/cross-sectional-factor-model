@@ -261,6 +261,102 @@ class TestSystematicTradingPipeline(unittest.TestCase):
             err_code = cli_main.main(["--data", "/nonexistent/path/missing_dir", "--quiet"])
         self.assertEqual(err_code, 1)
 
+    def test_warmup_history_zero_missingness_and_reconstitution_exit_returns(self) -> None:
+        # Construct 2014-2016 data with 6 stocks:
+        # - 10001..10004: in PIT universe for both 2015 and 2016
+        # - 10005: high mkt cap in Dec 2014 (in 2015 universe), drops mkt cap in Dec 2015
+        #   so it EXITS Top-5 on Jan 4, 2016, while continuing to trade with +0.05/day in Jan 2016!
+        # - 10006: low mkt cap in Dec 2014 (excluded in 2015), high mkt cap in Dec 2015
+        #   so it ENTERS Top-5 on Jan 4, 2016 with 252+ days of 2015 history!
+        dates = pd.bdate_range("2014-01-02", "2016-02-15")
+        rng = np.random.default_rng(123)
+        mkt_rets = rng.normal(0.0005, 0.01, size=len(dates))
+        df_dsi = pd.DataFrame({"date": dates, "vwretd": mkt_rets})
+        df_ff = pd.DataFrame({"date": dates, "rf": np.zeros(len(dates))})
+
+        rows = []
+        for idx_d, d in enumerate(dates):
+            for p in [10001, 10002, 10003, 10004, 10005, 10006]:
+                if p == 10005:
+                    prc = 100.0 if d.year <= 2014 or (d.year == 2015 and d.month < 12) else 10.0
+                    ret = 0.05 if (d.year == 2016 and d.month == 1) else float(0.8 * mkt_rets[idx_d] + 0.001)
+                elif p == 10006:
+                    prc = 10.0 if d.year <= 2014 or (d.year == 2015 and d.month < 12) else 120.0
+                    ret = float(1.1 * mkt_rets[idx_d] - 0.001)
+                else:
+                    prc = 50.0 + p % 10
+                    ret = float((0.7 + 0.1 * (p % 4)) * mkt_rets[idx_d] + 0.0005 * (p % 3))
+                rows.append({
+                    "date": d,
+                    "permno": p,
+                    "prc": prc,
+                    "ret": ret,
+                    "vol": 1_000_000.0,
+                    "shrout": 10_000.0,
+                })
+
+        df_dsf = pd.DataFrame(rows)
+        df_stocknames = pd.DataFrame({
+            "permno": [10001, 10002, 10003, 10004, 10005, 10006],
+            "namedt": pd.Timestamp("2013-01-01"),
+            "nameenddt": pd.Timestamp("2020-12-31"),
+            "shrcd": 11,
+            "exchcd": 1,
+            "siccd": 3571,
+        })
+        bundle = {"dsf": df_dsf, "stocknames": df_stocknames, "dsi": df_dsi, "ff_factors": df_ff}
+
+        pipe = SystematicTradingPipeline(
+            PipelineConfig(data_path=None, target_size=5, min_history_days=240, print_report=False)
+        )
+        ingested = pipe.ingest_and_adjust(raw_data=bundle)
+        feat_panel = pipe.engineer_features(
+            ingested["market_panel"], df_dsi=ingested["dsi"], history_panel=ingested["history_panel"]
+        )
+        target_panel = pipe.build_targets(
+            feat_panel, df_dsi=ingested["dsi"], history_panel=ingested["history_panel"]
+        )
+
+        # 1. On 2015-01-02 (first universe date): all 5 constituents have 0% missingness for mom_12_1 & beta_252d
+        jan_2015 = pd.Timestamp("2015-01-02")
+        cs_2015 = feat_panel.loc[jan_2015]
+        self.assertEqual(len(cs_2015), 5)
+        self.assertTrue((cs_2015["mom_12_1_missing"] == 0.0).all())
+        self.assertTrue((cs_2015["beta_252d_missing"] == 0.0).all())
+        # Cross-sectional z-scoring strictly over active 5 PIT constituents => mean == 0, std == 1
+        self.assertAlmostEqual(float(cs_2015["mom_12_1_z"].mean()), 0.0, places=10)
+        self.assertAlmostEqual(float(cs_2015["mom_12_1_z"].std(ddof=1)), 1.0, places=10)
+
+        # 2. On 2016-01-04 (first 2016 date): 10006 enters PIT universe with 0% missingness
+        jan_2016 = pd.Timestamp("2016-01-04")
+        self.assertIn((jan_2016, 10006), feat_panel.index)
+        self.assertNotIn((jan_2016, 10005), feat_panel.index)
+        self.assertEqual(float(feat_panel.loc[(jan_2016, 10006), "mom_12_1_missing"]), 0.0)
+        self.assertEqual(float(feat_panel.loc[(jan_2016, 10006), "beta_252d_missing"]), 0.0)
+
+        # 3. Reconstitution exit target: 10005 on 2015-12-30 enters at 2015-12-31 close and earns
+        #    Jan 2016 returns (+0.05/day across t+2..t+6 => 1.05^5 - 1), NOT 0% cash!
+        dec_30 = pd.Timestamp("2015-12-30")
+        expected_10005_fwd = (1.05 ** 5) - 1.0
+        self.assertAlmostEqual(float(target_panel.loc[(dec_30, 10005), "fwd_ret_5d"]), expected_10005_fwd, places=8)
+
+        # 4. BacktestSimulator using history_panel across Dec 31 -> Jan 2 earns +0.05/day on 10005
+        w_df = pd.DataFrame(
+            [[1.0, 0.0]],
+            index=[pd.Timestamp("2015-12-31")],
+            columns=[10005, 10001],
+        )
+        from src.portfolio import BacktestSimulator, TransactionCostModel
+        sim = BacktestSimulator(
+            cost_model=TransactionCostModel(fee_rate=0.0, borrow_rate=0.0),
+            n_cohorts=5,
+        )
+        sim_out = sim.run(weights=w_df, returns=ingested["history_panel"], return_col="ret_adj")
+        # First interval 2015-12-31 -> 2016-01-04 (booked on 2015-12-31): 0.20 * 0.05 = 0.01
+        self.assertAlmostEqual(float(sim_out["daily_summary"].loc[pd.Timestamp("2015-12-31"), "gross_return"]), 0.01, places=10)
+        # Continues holding across Jan 2016 without being misclassified as delisted
+        self.assertGreater(float(sim_out["executed_weights"].loc[pd.Timestamp("2016-01-04"), 10005]), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
