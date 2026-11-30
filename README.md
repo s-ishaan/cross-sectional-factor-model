@@ -52,18 +52,18 @@ To eliminate data snooping, lookahead bias, and backtest overfitting, the codeba
 - **WRDS Legacy SIZ Tables (`2014-01-01` to `2024-12-31`):** `crsp.dsf`, `crsp.dsedelist`, `crsp.stocknames`, `crsp.dsi.vwretd`, and `ff.factors_daily.rf`.
 - **Reconstitution Schedule:** Annual reconstitution on the final trading day of December ($T$), effective on the first trading day of January ($Y+1$).
 - **Pre-Ranking Eligibility Filters:**
-  1. US common equity share codes: $\text{shrcd} \in \{10, 11\}$
-  2. Effective-dated primary exchange: $\text{exchcd} \in \{1, 2, 3\}$ with $\text{namedt} \le T \le \text{nameenddt}$
-  3. Operating entity exclusions: $\text{siccd} \neq 6798$ (REITs) and $\text{siccd} \notin [6720, 6726]$ (closed-end funds)
+  1. US common equity share codes: `shrcd` $\in \{10, 11\}$
+  2. Effective-dated primary exchange: `exchcd` $\in \{1, 2, 3\}$ with $\text{namedt} \le T \le \text{nameenddt}$
+  3. Operating entity exclusions: `siccd` $\neq 6798$ (REITs) and `siccd` $\notin [6720, 6726]$ (closed-end funds)
   4. Minimum closing price hurdle: $|P_T| \ge 5.00$ USD and positive shares outstanding ($S_T > 0$)
-  5. Trailing return seasoning: at least $252$ valid daily returns in the prior $252$ market trading days
+  5. Trailing return seasoning: at least 252 valid daily returns in the prior 252 market trading days
 - **Selection & Contraction:** Eligible issues are ranked descending by $\text{Cap}_{i,T} = |P_{i,T}| \cdot S_{i,T} \cdot 1000$ with deterministic tie-breaking by `permno` ascending. Mid-year delistings naturally contract daily active membership to $500 - K_t$ without replacement. Missing PIT metadata raises an explicit `ValueError` (silent fallback disabled).
 
 ### 3.2 Delisting Engine (`src/data/delisting.py`)
 - **Total Return Compounding:** On delisting date `dlstdt`:
   $$R_{i,\text{total}} = (1 + R_{i,\text{ret}})(1 + R_{i,\text{dlret}}) - 1$$
-- **Missing `DLRET` Policy:** Exchange-sensitive Shumway imputation ($-30\%$ for NYSE/AMEX $\text{exchcd} \in \{1, 2\}$, $-55\%$ for NASDAQ $\text{exchcd} = 3$) is applied **strictly** to $\text{dlstcd} \in \{500, 520, 551\text{–}574, 580, 584\}$.
-- **Audit Log & Sensitivity Toggles:** Missing `DLRET` on all other codes (including mergers $200\text{–}299$ and non-listed $500$-series codes) is flagged `UNRESOLVED` in `get_unresolved_audit_log()` (setting numeric `dlret = 0.0` in baseline so compounding does not propagate `NaN`s), alongside `-100%` pessimistic and `0%` optimistic sensitivity modes.
+- **Missing `DLRET` Policy:** Exchange-sensitive Shumway imputation (-30% for NYSE/AMEX `exchcd` $\in \{1, 2\}$, -55% for NASDAQ `exchcd` $= 3$) is applied **strictly** to `dlstcd` $\in \{500, 520, 551\text{--}574, 580, 584\}$.
+- **Audit Log & Sensitivity Toggles:** Missing `DLRET` on all other codes (including mergers 200–299 and non-listed 500-series codes) is flagged `UNRESOLVED` in `get_unresolved_audit_log()` (setting numeric `dlret = 0.0` in baseline so compounding does not propagate `NaN`s), alongside -100% pessimistic and 0% optimistic sensitivity modes.
 
 ### 3.3 Exact 5-Factor Features & Preprocessing (`src/features/engine.py`)
 Computed at date $t$ close on the canonical market trading calendar:
@@ -76,13 +76,13 @@ Computed at date $t$ close on the canonical market trading calendar:
 | `beta_252d` | Rolling OLS slope vs. `crsp.dsi.vwretd` | $[t-251, t]$ | $K \ge 200$ paired |
 | `turnover_21d` | Mean of $\text{vol} / (\text{shrout} \times 1000)$ | $[t-20, t]$ | $K \ge 18$ |
 
-- **MAD Winsorization & Standardization:** Each date $t$, raw features are clipped cross-sectionally to $\text{median}_t \pm 5 \times 1.4826 \times \text{MAD}_t$ (falling back to $1\% / 99\%$ quantiles strictly if $\text{MAD}_t = 0$), then cross-sectionally z-scored.
+- **MAD Winsorization & Standardization:** Each date $t$, raw features are clipped cross-sectionally to $\text{median}_t \pm 5 \times 1.4826 \times \text{MAD}_t$ (falling back to 1% / 99% quantiles strictly if $\text{MAD}_t = 0$), then cross-sectionally z-scored.
 - **Imputation:** Missing feature values are imputed to cross-sectional median ($z = 0.0$) accompanied by binary `*_missing` indicator columns.
 
 ### 3.4 Continuous Targets, 6-Day Purge & Regime Schedule (`src/validation/`)
-- **Non-Anticipatory Continuous Target:** Signal at close $t \rightarrow$ enter at close $t+1 \rightarrow$ exit at close $t+6$:
+- **Non-Anticipatory Continuous Target:** Signal at close $t$ → enter at close $t+1$ → exit at close $t+6$:
   $$y_{i,t} = \prod_{j=2}^{6}(1 + R_{i,t+j}) - 1$$
-  Regression models train directly on continuous $y_{i,t}$ (no quantile discretization). Securities must be active at $t+1$ close; mid-horizon delistings on $t+2\text{–}t+6$ realize $R_{\text{total}}$ on `dlstdt` and hold $0\%$ cash through $t+6$.
+  Regression models train directly on continuous $y_{i,t}$ (no quantile discretization). Securities must be active at $t+1$ close; mid-horizon delistings on $t+2$ to $t+6$ realize $R_{\text{total}}$ on `dlstdt` and hold 0% cash through $t+6$.
 - **Strict 6-Trading-Day Purge:** `PurgedWalkForwardCV` and `ResearchScheduleSplitter` enforce:
   $$t_{\text{train}} \le T_{\text{val}} - 7$$
   excluding $T_{\text{val}} - 6$ through $T_{\text{val}} - 1$ on the market trading calendar.
@@ -93,18 +93,18 @@ Computed at date $t$ close on the canonical market trading calendar:
 
 ### 3.5 Models, Benchmarks & 5-Cohort Portfolio Simulation (`src/models/`, `src/portfolio/`)
 - **Model & Benchmark Suite:**
-  - **Constrained LightGBM:** Grid over $\text{max\_depth} \in \{2, 3, 4\}$, $\text{num\_leaves} \le 2^{\text{max\_depth}}$ (`2:{3,4}`, `3:{4,6,7,8}`, `4:{7,10,14}`), $\text{min\_child\_samples} \in \{250, 500, 1000\}$, $\text{learning\_rate} \in \{0.01, 0.03, 0.05\}$, with `subsample=0.8`, `subsample_freq=1`, `colsample_bytree=0.8`, validation L2 early stopping (`50` rounds), mean OOS daily Spearman IC selection, and leaf concentration diagnostics (unique `permno` counts and max single-stock share per leaf).
+  - **Constrained LightGBM:** Grid over `max_depth` $\in \{2, 3, 4\}$, `num_leaves` $\le 2^{\text{depth}}$ (`2:{3,4}`, `3:{4,6,7,8}`, `4:{7,10,14}`), `min_child_samples` $\in \{250, 500, 1000\}$, `learning_rate` $\in \{0.01, 0.03, 0.05\}$, with `subsample=0.8`, `subsample_freq=1`, `colsample_bytree=0.8`, validation L2 early stopping (`50` rounds), mean OOS daily Spearman IC selection, and leaf concentration diagnostics (unique `permno` counts and max single-stock share per leaf).
   - **Ridge Regression:** Tuned over $\alpha \in \{0.01, 0.1, 1, 10, 100, 1000\}$ on the 4 dev folds by mean OOS daily Spearman IC.
-  - **Benchmarks:** Standalone 12–1 Momentum, Aligned 5-Factor Heuristic ($z(\text{mom}_{12\text{–}1}) - z(\text{rev}_{1\text{m}}) - z(\text{vol}_{63\text{d}}) - z(\text{beta}_{252\text{d}}) - z(\text{turnover}_{21\text{d}})$), and Top-500 Cap-Weighted Universe ($t-1$ cap weights).
+  - **Benchmarks:** Standalone 12–1 Momentum, Aligned 5-Factor Heuristic ($z(\text{mom}_{\text{12-1}}) - z(\text{rev}_{\text{1m}}) - z(\text{vol}_{\text{63d}}) - z(\text{beta}_{\text{252d}}) - z(\text{turnover}_{\text{21d}})$), and Top-500 Cap-Weighted Universe ($t-1$ cap weights).
 - **Portfolio Construction & 5 Overlapping Cohorts:**
   - **Quintiles:** $q = 5$ primary ($q = 10$ sensitivity).
-  - **Option B (100% Gross Exposure):** $+50\%$ Long (top quintile, equal-weighted) / $-50\%$ Short (bottom quintile, equal-weighted), $\text{NAV} = 1.0$, daily spread $0.5\,(R_L - R_S)$. Long-Only Top Quintile ($+100\%$ Long / $0\%$ Short, $0$ borrow drag) is constructed for $H_5$.
-  - **5 Overlapping Cohorts:** Each day, $20\%$ of capital enters a new cohort at $t+1$ close, drifts unrebalanced across $t+2\text{–}t+6$, and exits at $t+6$ close; mid-horizon delistings settle at $R_{\text{total}}$ into $0\%$ cash until maturity.
-  - **Costs:** Linear transaction cost $\text{Cost}_t = 2c \cdot \text{Turnover}_t$ ($c = 5$ bps baseline; $10, 15$ bps sensitivity) plus short borrow drag $0.5\,(b / 252)$ ($b = 50$ bps annualized baseline; $100, 300$ bps sensitivity; $0$ for Long-Only). Almgren-Chriss market impact and ADV guards are strictly optional (`use_market_impact = False` by default).
+  - **Option B (100% Gross Exposure):** +50% Long (top quintile, equal-weighted) / -50% Short (bottom quintile, equal-weighted), $\text{NAV} = 1.0$, daily spread $0.5\,(R_L - R_S)$. Long-Only Top Quintile (+100% Long / 0% Short, 0 bps borrow drag) is constructed for $H_5$.
+  - **5 Overlapping Cohorts:** Each day, 20% of capital enters a new cohort at $t+1$ close, drifts unrebalanced across $t+2$ to $t+6$, and exits at $t+6$ close; mid-horizon delistings settle at $R_{\text{total}}$ into 0% cash until maturity.
+  - **Costs:** Linear transaction cost $\text{Cost}_t = 2c \cdot \text{Turnover}_t$ ($c = 5$ bps baseline; 10, 15 bps sensitivity) plus short borrow drag $0.5\,(b / 252)$ ($b = 50$ bps annualized baseline; 100, 300 bps sensitivity; 0 for Long-Only). Almgren-Chriss market impact and ADV guards are strictly optional (`use_market_impact = False` by default).
 
 ### 3.6 Statistical Inference (`src/evaluation/`)
 - **Excess Returns:** Daily `ff.factors_daily.rf` subtraction ($R_t - r_{f,t}$) for standalone portfolio excess returns and excess Sharpe (without double-subtracting $r_f$ from active spread $H_5$).
-- **Circular Block Bootstrap:** Joint date-level multi-strategy vector resampling with circular wrapping ($z_{T+j} = z_j$), block length $b = 5$ primary ($b \in \{10, 21\}$ sensitivity), $M = 10{,}000$ replications, `seed = 42`, outputting $95\%$ and $99\%$ percentile CIs for mean daily return, annualized Sharpe, and mean daily Spearman IC.
+- **Circular Block Bootstrap:** Joint date-level multi-strategy vector resampling with circular wrapping ($z_{T+j} = z_j$), block length $b = 5$ primary ($b \in \{10, 21\}$ sensitivity), $M = 10{,}000$ replications, `seed = 42`, outputting 95% and 99% percentile CIs for mean daily return, annualized Sharpe, and mean daily Spearman IC.
 - **Multiple-Testing Correction ($M = 5$):** Pre-specified one-sided upper-tail hypotheses ($H_0: \mu \le 0$ vs. $H_A: \mu > 0$) evaluated via Newey-West HAC standard errors ($L = 5$, $p_m = 1 - \Phi(t_m)$), **Benjamini-Hochberg FDR** ($q = 0.05$) primary adjusted p-values, and **Benjamini-Yekutieli** sensitivity:
   1. $H_1$: Standalone 12–1 Momentum L/S spread $> 0$
   2. $H_2$: Aligned 5-Factor Heuristic L/S spread $> 0$
