@@ -17,7 +17,7 @@ from src.portfolio.simulator import (
 
 
 class TestQuantilePortfolioAllocator(unittest.TestCase):
-    """Tests for dollar-neutral quantile portfolio construction."""
+    """Tests for Phase 3.5 Option B Long-Short (q=5/q=10) and Long-Only allocation."""
 
     @staticmethod
     def _build_predictions(
@@ -32,72 +32,66 @@ class TestQuantilePortfolioAllocator(unittest.TestCase):
         df["predicted_rank"] = df.groupby(level="date")["pred"].rank(pct=True)
         return df
 
-    def test_package_export_identity(self) -> None:
+    def test_package_export_and_defaults(self) -> None:
         self.assertIs(QuantilePortfolioAllocator, DirectAllocator)
         self.assertIs(TransactionCostModel, DirectCostModel)
         self.assertIs(BacktestSimulator, DirectSimulator)
 
-    def test_equal_weight_dollar_neutrality_and_gross_leverage(self) -> None:
+        alloc = QuantilePortfolioAllocator()
+        self.assertEqual(alloc.num_quantiles, 5)
+        self.assertEqual(alloc.top_quantile, 4)
+        self.assertEqual(alloc.bottom_quantile, 0)
+        self.assertEqual(alloc.mode, "long_short")
+        self.assertEqual(alloc.gross_leverage, 1.0)
+
+    def test_option_b_quintile_and_decile_sensitivity(self) -> None:
         preds = self._build_predictions(n_dates=5, n_assets=20)
-        allocator = QuantilePortfolioAllocator(
-            num_quantiles=10, top_quantile=9, bottom_quantile=0, weighting_scheme="equal"
-        )
-        allocated = allocator.allocate(preds)
 
-        self.assertEqual(list(allocated.index.names), ["date", "permno"])
-        self.assertIn("quantile", allocated.columns)
-        self.assertIn("weight", allocated.columns)
-
-        for _, group in allocated.groupby(level="date"):
-            w = group["weight"]
+        # Primary q=5 Option B: 4 longs (+0.125 each = +0.50), 4 shorts (-0.125 each = -0.50)
+        alloc_q5 = QuantilePortfolioAllocator(num_quantiles=5, mode="long_short")
+        w_q5 = alloc_q5.allocate(preds)
+        for _, grp in w_q5.groupby(level="date"):
+            w = grp["weight"]
             self.assertAlmostEqual(float(w.sum()), 0.0, places=12)
             self.assertAlmostEqual(float(w[w > 0].sum()), 0.5, places=12)
             self.assertAlmostEqual(float(w[w < 0].sum()), -0.5, places=12)
             self.assertAlmostEqual(float(w.abs().sum()), 1.0, places=12)
-            # 20 assets into 10 deciles => 2 longs (+0.25 each), 2 shorts (-0.25 each)
+            self.assertEqual(int((w > 0).sum()), 4)
+            self.assertEqual(int((w < 0).sum()), 4)
+            self.assertTrue(np.allclose(w[w > 0], 0.125))
+            self.assertTrue(np.allclose(w[w < 0], -0.125))
+
+        # Sensitivity q=10 Option B: 2 longs (+0.25 each = +0.50), 2 shorts (-0.25 each = -0.50)
+        alloc_q10 = QuantilePortfolioAllocator(num_quantiles=10, mode="long_short")
+        w_q10 = alloc_q10.allocate(preds)
+        for _, grp in w_q10.groupby(level="date"):
+            w = grp["weight"]
+            self.assertAlmostEqual(float(w.sum()), 0.0, places=12)
+            self.assertAlmostEqual(float(w[w > 0].sum()), 0.5, places=12)
+            self.assertAlmostEqual(float(w[w < 0].sum()), -0.5, places=12)
             self.assertEqual(int((w > 0).sum()), 2)
             self.assertEqual(int((w < 0).sum()), 2)
-            self.assertTrue(np.allclose(w[w > 0], 0.25))
-            self.assertTrue(np.allclose(w[w < 0], -0.25))
 
-        # Verify flat DataFrame format preservation and allocate_matrix()
-        flat_out = allocator.allocate(preds.reset_index())
+        # Verify flat DataFrame format preservation & allocate_matrix
+        flat_out = alloc_q5.allocate(preds.reset_index())
         self.assertFalse(isinstance(flat_out.index, pd.MultiIndex))
-        wide = allocator.allocate_matrix(preds)
+        wide = alloc_q5.allocate_matrix(preds)
         self.assertEqual(wide.shape, (5, 20))
         self.assertTrue(np.allclose(wide.sum(axis=1), 0.0))
         self.assertTrue(np.allclose(wide.abs().sum(axis=1), 1.0))
 
-    def test_rank_weighted_monotonicity_and_neutrality(self) -> None:
-        dates = pd.bdate_range("2022-02-01", periods=3)
-        permnos = [1001 + i for i in range(12)]
-        idx = pd.MultiIndex.from_product([dates, permnos], names=["date", "permno"])
-        # Strictly increasing signal across assets 1001..1012
-        signals = np.tile(np.arange(1, 13, dtype=float), len(dates))
-        preds = pd.DataFrame({"pred": signals}, index=idx)
+    def test_long_only_top_quintile_allocation(self) -> None:
+        preds = self._build_predictions(n_dates=4, n_assets=20)
+        alloc_lo = QuantilePortfolioAllocator(num_quantiles=5, mode="long_only")
+        allocated = alloc_lo.allocate(preds)
 
-        allocator = QuantilePortfolioAllocator(
-            num_quantiles=3, weighting_scheme="rank_weighted"
-        )
-        allocated = allocator.allocate(preds)
-
-        for d in dates:
-            cs = allocated.loc[d]
-            w = cs["weight"]
-            self.assertAlmostEqual(float(w.sum()), 0.0, places=12)
-            self.assertAlmostEqual(float(w[w > 0].sum()), 0.5, places=12)
-            self.assertAlmostEqual(float(w[w < 0].sum()), -0.5, places=12)
+        for _, grp in allocated.groupby(level="date"):
+            w = grp["weight"]
+            self.assertAlmostEqual(float(w.sum()), 1.0, places=12)
             self.assertAlmostEqual(float(w.abs().sum()), 1.0, places=12)
-
-            # Top tertile (assets 1009..1012): weights strictly increasing with signal
-            long_w = w[w > 0].to_numpy()
-            self.assertEqual(len(long_w), 4)
-            self.assertTrue(np.all(np.diff(long_w) > 0.0))
-
-            # Bottom tertile (assets 1001..1004): weakest signal gets most negative weight
-            short_w = w[w < 0].to_numpy()
-            self.assertEqual(len(short_w), 4)
-            self.assertTrue(np.all(np.diff(short_w) > 0.0))  # -0.2 < -0.15 < -0.1 < -0.05
+            self.assertEqual(int((w < 0).sum()), 0)
+            self.assertEqual(int((w > 0).sum()), 4)
+            self.assertTrue(np.allclose(w[w > 0], 0.25))
 
     def test_thin_cross_section_and_invalid_params(self) -> None:
         dates = pd.bdate_range("2022-03-01", periods=2)
@@ -105,7 +99,7 @@ class TestQuantilePortfolioAllocator(unittest.TestCase):
         idx = pd.MultiIndex.from_product([dates, permnos], names=["date", "permno"])
         preds = pd.DataFrame({"pred": np.arange(8, dtype=float)}, index=idx)
 
-        allocator = QuantilePortfolioAllocator(num_quantiles=10)
+        allocator = QuantilePortfolioAllocator(num_quantiles=5)
         allocated = allocator.allocate(preds)
         self.assertTrue((allocated["weight"] == 0.0).all())
         self.assertTrue(allocated["quantile"].isna().all())
@@ -115,188 +109,210 @@ class TestQuantilePortfolioAllocator(unittest.TestCase):
         with self.assertRaises(ValueError):
             QuantilePortfolioAllocator(num_quantiles=5, top_quantile=2, bottom_quantile=2)
         with self.assertRaises(ValueError):
-            QuantilePortfolioAllocator(weighting_scheme="invalid")
+            QuantilePortfolioAllocator(mode="invalid_mode")
+        with self.assertRaises(ValueError):
+            QuantilePortfolioAllocator(weighting_scheme="rank_weighted")
 
 
-class TestTransactionCostAndSimulator(unittest.TestCase):
-    """Tests for drift-adjusted turnover, 3-component costs, and liquidity limits."""
+class TestOverlappingCohortBacktestSimulator(unittest.TestCase):
+    """Tests for 5 overlapping cohorts, t+1->t+6 drift, delisting cash settlement, and costs."""
 
-    def test_passive_weight_drift_and_exact_turnover(self) -> None:
-        dates = pd.bdate_range("2022-04-01", periods=4)
+    def test_single_cohort_t_plus_1_to_t_plus_6_drift_and_exit(self) -> None:
+        # 8 dates: d[0] signal -> enters d[1] close (20% of NAV), drifts d[2..6], exits d[6] close
+        dates = pd.bdate_range("2022-04-01", periods=8)
         permnos = [101, 102]
-
-        # Target weights on first 3 dates; 4th date provides t+1 returns for date 2
-        weights = pd.DataFrame(
-            [[0.5, -0.5], [0.5, -0.5], [0.5, -0.5]],
-            index=dates[:3],
-            columns=permnos,
-        )
+        # Signal at d[0]: +0.5 long 101, -0.5 short 102
+        weights = pd.DataFrame([[0.5, -0.5]], index=[dates[0]], columns=permnos)
         returns = pd.DataFrame(
             [
-                [0.00, 0.00],   # d0
-                [0.20, -0.10],  # d1: R_{p,0} = 0.5*0.20 + (-0.5)*(-0.10) = 0.15
-                [-0.05, 0.05],  # d2: R_{p,1} = 0.5*(-0.05) + (-0.5)*(0.05) = -0.05
-                [0.02, 0.01],   # d3: R_{p,2} = 0.5*0.02 + (-0.5)*0.01 = 0.005
+                [0.10, -0.10],  # d[0]: ignored due to execution_lag=1
+                [0.20, -0.20],  # d[1]: entry day return (before t+1 close -> ignored)
+                [0.05, -0.05],  # d[2] (t+2): cohort earns 0.2*(0.5*0.05 + (-0.5)*(-0.05)) = +0.005
+                [0.02, 0.00],   # d[3] (t+3)
+                [0.01, -0.01],  # d[4] (t+4)
+                [0.03, 0.02],   # d[5] (t+5)
+                [-0.02, 0.04],  # d[6] (t+6): exit close after earning d[6] return
+                [0.50, -0.50],  # d[7] (t+7): cohort already exited -> 0.0 return!
             ],
             index=dates,
             columns=permnos,
         )
 
-        # Zero out costs to isolate drift & turnover math
-        cost_model = TransactionCostModel(fee_rate=0.0, impact_coeff=0.0, borrow_rate=0.0)
-        sim = BacktestSimulator(cost_model=cost_model)
-        out = sim.run(weights=weights, returns=returns)
+        sim = BacktestSimulator(
+            cost_model=TransactionCostModel(fee_rate=0.0, borrow_rate=0.0),
+            n_cohorts=5,
+        )
+        self.assertFalse(sim.use_market_impact)
+        out = sim.run(weights=weights, returns=returns, execution_lag=1)
         summary = out["daily_summary"]
 
-        # Day 0: initial build from 0 -> [+0.5, -0.5], sum(|dw|) = 1.0 => turnover = 0.5
-        self.assertAlmostEqual(summary.loc[dates[0], "turnover"], 0.5, places=12)
-        self.assertAlmostEqual(summary.loc[dates[0], "gross_return"], 0.15, places=12)
+        # Simulation starts at d[1] (t+1 close) and runs through d[6] (t+6 exit close)
+        self.assertEqual(list(summary.index), list(dates[1:7]))
+        # Entry at d[1] close: 20% gross exposure (+0.10, -0.10), 80% cash
+        self.assertAlmostEqual(summary.loc[dates[1], "gross_exposure"], 0.20, places=12)
+        self.assertAlmostEqual(summary.loc[dates[1], "cash_exposure"], 0.80, places=12)
+        self.assertEqual(int(summary.loc[dates[1], "n_active_cohorts"]), 1)
+        # Entry turnover = 0.5 * (0.10 + 0.10) = 0.10
+        self.assertAlmostEqual(summary.loc[dates[1], "turnover"], 0.10, places=12)
+        # First interval return (d[1] -> d[2]): 0.10*(0.05) + (-0.10)*(-0.05) = 0.01
+        self.assertAlmostEqual(summary.loc[dates[1], "gross_return"], 0.01, places=12)
 
-        # Day 1 drifted weights: w_{1^-} = w_0 * (1 + R_1) / (1 + 0.15)
-        expected_drift_0 = 0.5 * 1.20 / 1.15
-        expected_drift_1 = -0.5 * 0.90 / 1.15
-        self.assertAlmostEqual(
-            out["drifted_weights"].loc[dates[1], 101], expected_drift_0, places=12
-        )
-        self.assertAlmostEqual(
-            out["drifted_weights"].loc[dates[1], 102], expected_drift_1, places=12
-        )
+        # Intermediate days d[2..5]: unrebalanced => zero turnover
+        for d in dates[2:6]:
+            self.assertAlmostEqual(summary.loc[d, "turnover"], 0.0, places=12)
+            self.assertEqual(int(summary.loc[d, "n_active_cohorts"]), 1)
 
-        expected_dw_0 = 0.5 - expected_drift_0
-        expected_dw_1 = -0.5 - expected_drift_1
-        expected_turnover_1 = 0.5 * (abs(expected_dw_0) + abs(expected_dw_1))
-        self.assertAlmostEqual(
-            summary.loc[dates[1], "turnover"], expected_turnover_1, places=12
-        )
-        self.assertAlmostEqual(summary.loc[dates[1], "gross_return"], -0.05, places=12)
-        self.assertAlmostEqual(summary.loc[dates[2], "gross_return"], 0.005, places=12)
+        # Exit at d[6] close: all holdings liquidated -> executed_weights == 0, gross_return == 0
+        self.assertEqual(int(summary.loc[dates[6], "n_active_cohorts"]), 0)
+        self.assertAlmostEqual(summary.loc[dates[6], "gross_exposure"], 0.0, places=12)
+        self.assertAlmostEqual(summary.loc[dates[6], "gross_return"], 0.0, places=12)
+        self.assertGreater(summary.loc[dates[6], "turnover"], 0.0)
 
-    def test_non_rebalance_days_drift_with_zero_trade_turnover(self) -> None:
-        dates = pd.bdate_range("2022-05-02", periods=4)
-        permnos = [101, 102]
-        # Rebalance only on day 0 and day 2
-        weights = pd.DataFrame(
-            [[0.5, -0.5], [0.5, -0.5]],
-            index=[dates[0], dates[2]],
-            columns=permnos,
-        )
-        returns = pd.DataFrame(
-            [[0.0, 0.0], [0.10, -0.05], [0.02, 0.03], [0.01, -0.01]],
-            index=dates,
-            columns=permnos,
-        )
-        cost_model = TransactionCostModel(fee_rate=5e-4, impact_coeff=0.0, borrow_rate=0.0050)
-        sim = BacktestSimulator(cost_model=cost_model)
-        out = sim.run(weights=weights, returns=returns)
-        summary = out["daily_summary"]
+    def test_five_overlapping_cohorts_steady_state_exposure_and_turnover(self) -> None:
+        dates = pd.bdate_range("2022-05-02", periods=14)
+        permnos = [101, 102, 103, 104]
+        # Rotate completely between pair (101,102) and pair (103,104) every 5 days
+        w_rows = []
+        for idx in range(10):
+            if (idx // 5) % 2 == 0:
+                w_rows.append([0.5, -0.5, 0.0, 0.0])
+            else:
+                w_rows.append([0.0, 0.0, 0.5, -0.5])
+        weights = pd.DataFrame(w_rows, index=dates[:10], columns=permnos)
+        # Zero returns to isolate exact steady-state cohort weights & 20% turnover
+        returns = pd.DataFrame(0.0, index=dates, columns=permnos)
 
-        # Day 1 is a passive hold day => zero turnover and zero fee cost, positive borrow cost
-        self.assertAlmostEqual(summary.loc[dates[1], "turnover"], 0.0, places=12)
-        self.assertAlmostEqual(summary.loc[dates[1], "fee_cost"], 0.0, places=12)
-        self.assertGreater(summary.loc[dates[1], "borrow_cost"], 0.0)
-        # Executed weights on day 1 equal drifted weights
-        self.assertTrue(
-            np.allclose(
-                out["executed_weights"].loc[dates[1]],
-                out["drifted_weights"].loc[dates[1]],
-            )
-        )
-
-    def test_three_component_cost_decomposition(self) -> None:
-        dates = pd.bdate_range("2022-06-01", periods=2)
-        permnos = [101, 102]
-
-        weights = pd.DataFrame([[0.5, -0.5]], index=[dates[0]], columns=permnos)
-        returns = pd.DataFrame([[0.0, 0.0], [0.04, -0.02]], index=dates, columns=permnos)
-        daily_vol = pd.DataFrame([[0.02, 0.03]], index=[dates[0]], columns=permnos)
-        adv = pd.DataFrame([[10_000_000_000.0, 10_000_000_000.0]], index=[dates[0]], columns=permnos)
-
-        aum = 100_000_000.0
         c_fee = 5e-4
-        eta = 0.10
-        borrow_rate = 0.0050
-        cost_model = TransactionCostModel(
-            fee_rate=c_fee,
-            impact_coeff=eta,
-            aum=aum,
-            borrow_rate=borrow_rate,
-            max_participation=0.05,
+        b_rate = 0.0050
+        sim = BacktestSimulator(
+            cost_model=TransactionCostModel(fee_rate=c_fee, borrow_rate=b_rate),
+            n_cohorts=5,
         )
-        sim = BacktestSimulator(cost_model=cost_model)
-        out = sim.run(
-            weights=weights,
-            returns=returns,
-            daily_volatility=daily_vol,
-            adv=adv,
-        )
-        row = out["daily_summary"].loc[dates[0]]
+        out = sim.run(weights=weights, returns=returns)
+        summary = out["daily_summary"]
 
-        # Day 0 trades: dw = [+0.5, -0.5] => sum(|dw|) = 1.0
-        expected_fee = c_fee * 1.0
-        expected_impact = eta * (
-            0.02 * np.sqrt(0.5 * aum / 1e10) + 0.03 * np.sqrt(0.5 * aum / 1e10)
-        )
-        expected_borrow = (borrow_rate / 252.0) * 0.5
-        expected_total = expected_fee + expected_impact + expected_borrow
-        expected_gross = 0.5 * 0.04 + (-0.5) * (-0.02)
+        # Ramp-up days 0..3: 1, 2, 3, 4 cohorts (gross 0.2, 0.4, 0.6, 0.8)
+        for i in range(4):
+            self.assertEqual(int(summary.iloc[i]["n_active_cohorts"]), i + 1)
+            self.assertAlmostEqual(summary.iloc[i]["gross_exposure"], 0.2 * (i + 1), places=12)
 
-        self.assertAlmostEqual(row["fee_cost"], expected_fee, places=12)
-        self.assertAlmostEqual(row["impact_cost"], expected_impact, places=12)
-        self.assertAlmostEqual(row["borrow_cost"], expected_borrow, places=12)
-        self.assertAlmostEqual(row["total_cost"], expected_total, places=12)
-        self.assertAlmostEqual(row["gross_return"], expected_gross, places=12)
-        self.assertAlmostEqual(row["net_return"], expected_gross - expected_total, places=12)
+        # Steady state on day 4: 5 cohorts active => 100% gross (+0.5 L / -0.5 S), 0% net
+        self.assertEqual(int(summary.iloc[4]["n_active_cohorts"]), 5)
+        self.assertAlmostEqual(summary.iloc[4]["gross_exposure"], 1.0, places=12)
+        self.assertAlmostEqual(summary.iloc[4]["net_exposure"], 0.0, places=12)
+        self.assertAlmostEqual(summary.iloc[4]["borrow_cost"], 0.5 * (b_rate / 252.0), places=12)
 
-        # Verify annualized volatility flag divides by sqrt(252) identically
-        ann_vol = daily_vol * np.sqrt(252.0)
-        out_ann = sim.run(
-            weights=weights,
-            returns=returns,
-            daily_volatility=ann_vol,
-            adv=adv,
-            volatility_is_annualized=True,
-        )
-        self.assertAlmostEqual(
-            out_ann["daily_summary"].loc[dates[0], "impact_cost"],
-            expected_impact,
-            places=12,
-        )
+        # Day 5 (cohort 0 of (101,102) exits -0.20, new cohort of (103,104) enters +0.20):
+        # sum(|dw|) = 0.40 => one-way turnover = 0.20 => fee = 2 * c * 0.20 = 2e-4
+        self.assertAlmostEqual(summary.iloc[5]["turnover"], 0.20, places=12)
+        self.assertAlmostEqual(summary.iloc[5]["fee_cost"], 2.0 * c_fee * 0.20, places=12)
+        self.assertAlmostEqual(summary.iloc[5]["borrow_cost"], 0.5 * (b_rate / 252.0), places=12)
+        self.assertAlmostEqual(summary.iloc[5]["impact_cost"], 0.0, places=12)
 
-    def test_liquidity_guard_warning_and_clamping(self) -> None:
-        dates = pd.bdate_range("2022-07-01", periods=2)
+    def test_mid_horizon_delisting_settles_to_cash_without_early_rebalance(self) -> None:
+        dates = pd.bdate_range("2022-06-01", periods=8)
+        permnos = [101, 102]
+        # Cohort enters at d[0] close: +0.5 on 101, -0.5 on 102 (20% => +0.10, -0.10)
+        weights = pd.DataFrame([[0.5, -0.5]], index=[dates[0]], columns=permnos)
+        # 101 delists on d[2] with R_total = -0.40; absent on d[3..7]; 102 has 0% return throughout
+        rows = []
+        for idx, d in enumerate(dates):
+            if idx <= 2:
+                r101 = -0.40 if idx == 2 else 0.0
+                rows.append({"date": d, "permno": 101, "ret_adj": r101, "is_delisting_day": idx == 2})
+            rows.append({"date": d, "permno": 102, "ret_adj": 0.0, "is_delisting_day": False})
+        returns_panel = pd.DataFrame(rows).set_index(["date", "permno"])
+
+        sim = BacktestSimulator(
+            cost_model=TransactionCostModel(fee_rate=0.001, borrow_rate=0.0),
+            n_cohorts=5,
+        )
+        out = sim.run(weights=weights, returns=returns_panel, return_col="ret_adj")
+        summary = out["daily_summary"]
+
+        # Over (d[1], d[2]] (booked on d[1]), cohort realizes +0.10 * (-0.40) = -0.04
+        self.assertAlmostEqual(summary.loc[dates[1], "gross_return"], -0.04, places=12)
+
+        # At d[2] close: 101 settled into 0% cash (executed_weight[d[2], 101] == 0.0)
+        # and ZERO artificial trade turnover is charged on d[2] or d[3]!
+        self.assertAlmostEqual(out["executed_weights"].loc[dates[2], 101], 0.0, places=12)
+        self.assertAlmostEqual(summary.loc[dates[2], "turnover"], 0.0, places=12)
+        self.assertAlmostEqual(summary.loc[dates[2], "fee_cost"], 0.0, places=12)
+        self.assertAlmostEqual(summary.loc[dates[3], "turnover"], 0.0, places=12)
+        # On d[5] exit close, only short 102 remains to liquidate (0.10 / (1 - 0.04) => turnover 0.5 * |dw|)
+        self.assertAlmostEqual(out["trades"].loc[dates[5], 101], 0.0, places=12)
+        self.assertLess(out["drifted_weights"].loc[dates[5], 102], 0.0)
+
+    def test_long_only_zero_borrow_and_cost_sensitivity_sweeps(self) -> None:
+        dates = pd.bdate_range("2022-07-01", periods=8)
+        permnos = [101, 102]
+        weights = pd.DataFrame(
+            [[1.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.0, 1.0], [1.0, 0.0]],
+            index=dates[:5],
+            columns=permnos,
+        )
+        returns = pd.DataFrame(0.01, index=dates, columns=permnos)
+
+        # Long-Only: zero short exposure => zero borrow drag even with borrow_rate=300 bps
+        sim_lo = BacktestSimulator(
+            cost_model=TransactionCostModel(fee_rate=5e-4, borrow_rate=0.0300),
+            n_cohorts=5,
+        )
+        out_lo = sim_lo.run(weights=weights, returns=returns)
+        self.assertTrue((out_lo["daily_summary"]["borrow_cost"] == 0.0).all())
+        self.assertTrue((out_lo["daily_summary"]["short_exposure"] == 0.0).all())
+
+        # Sensitivity sweeps for Option B L/S: c in {5, 10, 15} bps, b in {50, 100, 300} bps
+        ls_weights = pd.DataFrame([[0.5, -0.5]] * 5, index=dates[:5], columns=permnos)
+        zero_ret = pd.DataFrame(0.0, index=dates, columns=permnos)
+        for c_bps in (5e-4, 10e-4, 15e-4):
+            for b_bps in (0.0050, 0.0100, 0.0300):
+                sim_s = BacktestSimulator(
+                    cost_model=TransactionCostModel(fee_rate=c_bps, borrow_rate=b_bps),
+                    n_cohorts=5,
+                )
+                row4_zero = sim_s.run(weights=ls_weights, returns=zero_ret)["daily_summary"].iloc[4]
+                self.assertAlmostEqual(row4_zero["borrow_cost"], 0.5 * (b_bps / 252.0), places=12)
+                self.assertAlmostEqual(row4_zero["fee_cost"], 2.0 * c_bps * row4_zero["turnover"], places=12)
+
+                row4_drift = sim_s.run(weights=ls_weights, returns=returns)["daily_summary"].iloc[4]
+                self.assertAlmostEqual(
+                    row4_drift["borrow_cost"],
+                    abs(row4_drift["short_exposure"]) * (b_bps / 252.0),
+                    places=12,
+                )
+
+    def test_market_impact_and_adv_guards_disabled_by_default(self) -> None:
+        dates = pd.bdate_range("2022-08-01", periods=6)
         permnos = [101, 102]
         weights = pd.DataFrame([[0.5, -0.5]], index=[dates[0]], columns=permnos)
-        returns = pd.DataFrame([[0.0, 0.0], [0.01, -0.01]], index=dates, columns=permnos)
-        daily_vol = pd.DataFrame([[0.02, 0.02]], index=[dates[0]], columns=permnos)
+        returns = pd.DataFrame(0.0, index=dates, columns=permnos)
+        daily_vol = pd.DataFrame(0.05, index=dates, columns=permnos)
+        # Tiny ADV ($100k vs $10M trade) would trigger huge impact & violations if enabled
+        adv = pd.DataFrame(100_000.0, index=dates, columns=permnos)
 
-        # AUM = 100M, trade notional = 50M per stock.
-        # Stock 101 ADV = 1B (50M / 1B = 5% > 1.5% limit -> VIOLATION!)
-        # Stock 102 ADV = 10B (50M / 10B = 0.5% <= 1.5% limit -> OK)
-        adv = pd.DataFrame([[1_000_000_000.0, 10_000_000_000.0]], index=[dates[0]], columns=permnos)
-        cost_model = TransactionCostModel(aum=100_000_000.0, max_participation=0.015)
-
-        # 1. Warn mode: emits UserWarning, logs violation, keeps original weights
-        sim_warn = BacktestSimulator(cost_model=cost_model, liquidity_mode="warn")
+        # Default use_market_impact=False: zero impact, zero violations, no warnings
+        sim_default = BacktestSimulator(liquidity_mode="warn")
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            out_warn = sim_warn.run(weights=weights, returns=returns, daily_volatility=daily_vol, adv=adv)
-        self.assertTrue(any(issubclass(w.category, UserWarning) for w in caught))
-        self.assertEqual(int(out_warn["daily_summary"].loc[dates[0], "n_liquidity_violations"]), 1)
-        self.assertEqual(len(out_warn["liquidity_violations"]), 1)
-        self.assertEqual(int(out_warn["liquidity_violations"].iloc[0]["permno"]), 101)
-        self.assertAlmostEqual(out_warn["executed_weights"].loc[dates[0], 101], 0.5, places=12)
+            out_default = sim_default.run(
+                weights=weights, returns=returns, daily_volatility=daily_vol, adv=adv
+            )
+        self.assertEqual(len(caught), 0)
+        self.assertTrue((out_default["daily_summary"]["impact_cost"] == 0.0).all())
+        self.assertTrue((out_default["daily_summary"]["n_liquidity_violations"] == 0).all())
+        self.assertTrue(out_default["liquidity_violations"].empty)
 
-        # 2. Cap mode: clamps trade on 101 to 0.015 * 1B / 100M = 0.15
-        sim_cap = BacktestSimulator(cost_model=cost_model, liquidity_mode="cap")
-        with warnings.catch_warnings(record=True) as caught_cap:
+        # Explicitly enabled use_market_impact=True: computes impact & records ADV violations
+        sim_impact = BacktestSimulator(use_market_impact=True, liquidity_mode="warn")
+        with warnings.catch_warnings(record=True) as caught_imp:
             warnings.simplefilter("always")
-            out_cap = sim_cap.run(weights=weights, returns=returns, daily_volatility=daily_vol, adv=adv)
-        self.assertTrue(any(issubclass(w.category, UserWarning) for w in caught_cap))
-        self.assertAlmostEqual(out_cap["executed_weights"].loc[dates[0], 101], 0.15, places=12)
-        self.assertAlmostEqual(out_cap["executed_weights"].loc[dates[0], 102], -0.50, places=12)
-        # Verify post-cap participation constraint holds strictly
-        capped_notional = out_cap["trades"].loc[dates[0]].abs() * cost_model.aum
-        self.assertTrue((capped_notional <= cost_model.max_participation * adv.loc[dates[0]] + 1e-9).all())
+            out_impact = sim_impact.run(
+                weights=weights, returns=returns, daily_volatility=daily_vol, adv=adv
+            )
+        self.assertTrue(any(issubclass(w.category, UserWarning) for w in caught_imp))
+        self.assertGreater(out_impact["daily_summary"].iloc[0]["impact_cost"], 0.0)
+        self.assertGreater(len(out_impact["liquidity_violations"]), 0)
 
 
 if __name__ == "__main__":

@@ -1,11 +1,23 @@
 """
-End-to-End Quantitative Strategy Pipeline Orchestrator.
+End-to-End Phase 3.5 Quantitative Equity Research Pipeline Orchestrator.
 
-Binds all six modular subsystems—ingestion/delisting adjustment, point-in-time
-universe selection, cross-sectional feature engineering, non-anticipatory target
-labeling, purged walk-forward ML, dollar-neutral quantile portfolio construction,
-drift-adjusted friction simulation, and performance attribution—into a single
-reproducible execution engine.
+Binds all Phase 3.5 subsystems into a reproducible, leak-free research engine:
+    1. WRDS / local Parquet ingestion (`crsp.dsf`, `crsp.stocknames`, `crsp.dsedelist`,
+       `crsp.dsi.vwretd`, `ff.factors_daily.rf`), strict Shumway delisting adjustment
+       with UNRESOLVED audit logging, and Point-in-Time CRSP Top-500 universe selection.
+    2. Calendar-aligned 5-factor feature engineering (`mom_12_1`, `rev_1m`, `vol_63d`,
+       `beta_252d`, `turnover_21d`), daily MAD winsorization, Z-scoring, and median
+       (`z=0`) imputation with missingness indicators.
+    3. Continuous calendar-aligned forward targets (`t+1` close -> `t+6` close) with
+       mid-horizon delisting cash settlement.
+    4. Strict 6-trading-day purged regime schedule:
+       - Development/Tuning: 2015-2021 (4 expanding folds validating 2018-2021)
+       - Quarantined Validation: 2022-2023
+       - Untouched Final Test: 2024-01-02 to 2024-12-20 (locked by default)
+    5. Model & benchmark suite: Constrained LightGBM, Tuned Ridge, Standalone 12-1
+       Momentum, Aligned 5-Factor Heuristic, and Top-500 Cap-Weighted Universe.
+    6. 5-overlapping-cohort Option B L/S & Long-Only simulation (`use_market_impact=False`).
+    7. Daily `rf` excess returns, Circular Block Bootstrap, and M=5 Newey-West HAC + BH/BY FDR.
 """
 
 from __future__ import annotations
@@ -19,7 +31,6 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Optional, Union
 
-import lightgbm as lgb
 import numpy as np
 import pandas as pd
 
@@ -27,12 +38,23 @@ from src.data.delisting import CRSPDelistingAdjuster
 from src.data.universe import PointInTimeUniverse
 from src.data.wrds_fetcher import WRDSFetcher
 from src.evaluation.alphalens_adapter import AlphalensAdapter
+from src.evaluation.bootstrap import CircularBlockBootstrap
+from src.evaluation.fdr import MultipleTestingEvaluator
 from src.evaluation.metrics import PerformanceAttribution
 from src.features.engine import CrossSectionalFeatureEngine
-from src.models.walk_forward import WalkForwardModelEngine
+from src.models.benchmarks import (
+    AlignedFiveFactorHeuristic,
+    CapWeightedUniverseBenchmark,
+    StandaloneMomentumBenchmark,
+)
+from src.models.walk_forward import (
+    ConstrainedLightGBMTuner,
+    RidgeTuner,
+    WalkForwardModelEngine,
+)
 from src.portfolio.allocator import QuantilePortfolioAllocator
 from src.portfolio.simulator import BacktestSimulator, TransactionCostModel
-from src.validation.splitters import PurgedWalkForwardCV
+from src.validation.splitters import ResearchScheduleSplitter
 from src.validation.target import ForwardReturnTargetBuilder
 
 logger = logging.getLogger(__name__)
@@ -40,10 +62,10 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class PipelineConfig:
-    """Configuration parameters for the end-to-end quantitative strategy pipeline."""
+    """Configuration parameters for the frozen Phase 3.5 research pipeline."""
 
     # Data ingestion
-    data_path: Optional[Union[str, Path]] = "raw_crsp_data.parquet"
+    data_path: Optional[Union[str, Path]] = "data/raw"
     use_wrds: bool = False
     start_date: str = "2014-01-01"
     end_date: str = "2024-12-31"
@@ -55,62 +77,65 @@ class PipelineConfig:
     target_size: int = 500
     min_price: float = 5.0
     min_history_days: int = 252
-    exchange_sensitive_delist: bool = False
+    require_pit_universe: bool = True
+    exchange_sensitive_delist: bool = True
+    delisting_sensitivity: str = "shumway"
 
-    # Feature engineering
-    lookback_windows: tuple[int, ...] = (5, 21, 63, 252)
-    winsor_quantiles: tuple[float, float] = (0.01, 0.99)
-    feature_cols: Optional[list[str]] = None
-
-    # Target construction
+    # Feature & target construction
     holding_period: int = 5
-    num_quantiles: int = 10
     execution_lag: int = 1
+    purge_days: int = 6
+    mad_k: float = 5.0
+    mad_scale: float = 1.4826
+    winsor_quantiles: tuple[float, float] = (0.01, 0.99)
 
-    # Walk-forward cross-validation
-    n_splits: int = 5
-    purge_holding_period: Optional[int] = None
-    embargo_days: int = 0
-    min_train_dates: Optional[int] = None
+    # Regime schedule & 2024 test lock
+    run_final_test: bool = False
+    dev_start: str = "2015-01-01"
+    dev_end: str = "2021-12-31"
+    dev_val_years: tuple[int, ...] = (2018, 2019, 2020, 2021)
+    val_start: str = "2022-01-01"
+    val_end: str = "2023-12-31"
+    test_start: str = "2024-01-02"
+    test_end: str = "2024-12-20"
 
-    # LightGBM model hyperparameters
-    n_estimators: int = 100
-    learning_rate: float = 0.05
-    max_depth: int = 4
-    min_child_samples: int = 20
+    # Model hyperparameters
+    lgb_depth_leaves_grid: Optional[dict[int, tuple[int, ...]]] = None
+    lgb_min_child_samples_grid: tuple[int, ...] = (250, 500, 1000)
+    lgb_learning_rate_grid: tuple[float, ...] = (0.01, 0.03, 0.05)
+    lgb_n_estimators: int = 1000
+    lgb_early_stopping_rounds: int = 50
+    ridge_alphas: tuple[float, ...] = (0.01, 0.1, 1.0, 10.0, 100.0, 1000.0)
     random_state: int = 42
+    n_jobs: int = -1
 
-    # Portfolio construction
-    top_quantile: Optional[int] = None
-    bottom_quantile: int = 0
-    weighting_scheme: str = "equal"
-    gross_leverage: float = 1.0
-    auto_adjust_quantiles: bool = True
-
-    # Execution & transaction cost simulation
-    aum: float = 100_000_000.0
+    # Portfolio & execution friction
+    num_quantiles: int = 5
+    n_cohorts: int = 5
     fee_rate: float = 5e-4
-    impact_coeff: float = 0.10
     borrow_rate: float = 0.0050
+    use_market_impact: bool = False
+    impact_coeff: float = 0.10
+    aum: float = 100_000_000.0
     max_participation: float = 0.015
-    liquidity_mode: str = "warn"
+    liquidity_mode: str = "ignore"
 
-    # Attribution & output
-    risk_free_rate: float = 0.0
+    # Statistical inference & reporting
+    bootstrap_block_length: int = 5
+    bootstrap_n_boot: int = 10_000
+    bootstrap_seed: int = 42
+    nw_max_lags: int = 5
+    fdr_alpha: float = 0.05
+    risk_free_rate_fallback: Optional[float] = None
     mar: float = 0.0
     trading_days_per_year: int = 252
-    run_alphalens: bool = True
+    run_alphalens: bool = False
     alphalens_periods: tuple[int, ...] = (1, 5, 10)
     output_dir: Union[str, Path] = "reports"
     save_artifacts: bool = True
     print_report: bool = True
 
     def __post_init__(self) -> None:
-        if self.purge_holding_period is None:
-            self.purge_holding_period = self.holding_period
-        if self.top_quantile is None:
-            self.top_quantile = self.num_quantiles - 1
-
         if len(self.winsor_quantiles) != 2:
             raise ValueError("winsor_quantiles must be a (lower, upper) 2-tuple.")
         lq, uq = self.winsor_quantiles
@@ -122,10 +147,12 @@ class PipelineConfig:
             raise ValueError("holding_period must be >= 1.")
         if self.execution_lag < 0:
             raise ValueError("execution_lag must be >= 0.")
+        if self.purge_days < 0:
+            raise ValueError("purge_days must be >= 0.")
         if self.num_quantiles < 2:
             raise ValueError("num_quantiles must be >= 2.")
-        if self.n_splits < 2:
-            raise ValueError("n_splits must be >= 2.")
+        if self.n_cohorts < 1:
+            raise ValueError("n_cohorts must be >= 1.")
         if self.aum <= 0.0:
             raise ValueError("aum must be strictly positive.")
         if self.target_size < 1:
@@ -146,7 +173,7 @@ def _to_json_safe(obj: Any) -> Any:
     if isinstance(obj, pd.Timestamp):
         return None if pd.isna(obj) else obj.isoformat()
     if isinstance(obj, pd.DataFrame):
-        return [_to_json_safe(rec) for rec in obj.to_dict(orient="records")]
+        return [_to_json_safe(rec) for rec in obj.reset_index().to_dict(orient="records")]
     if isinstance(obj, pd.Series):
         return {str(k): _to_json_safe(v) for k, v in obj.items()}
     if isinstance(obj, dict):
@@ -159,7 +186,7 @@ def _to_json_safe(obj: Any) -> Any:
 
 
 class SystematicTradingPipeline:
-    """Unified orchestrator binding all Phase 1 and Phase 2 quantitative subsystems."""
+    """Unified Phase 3.5 orchestrator across data, modeling, 5-cohort simulation, and inference."""
 
     _COLUMN_ALIASES: dict[str, str] = {
         "close": "prc",
@@ -169,7 +196,6 @@ class SystematicTradingPipeline:
     }
 
     def __init__(self, config: Optional[PipelineConfig] = None) -> None:
-        """Initialize the pipeline orchestrator with a PipelineConfig."""
         self.config = config if config is not None else PipelineConfig()
 
     @classmethod
@@ -227,6 +253,13 @@ class SystematicTradingPipeline:
         if not path.exists():
             raise FileNotFoundError(f"Data source path does not exist: {path}")
 
+        table_files = (
+            ("stocknames", "crsp_stocknames.parquet"),
+            ("dsedelist", "crsp_dsedelist.parquet"),
+            ("dsi", "crsp_dsi.parquet"),
+            ("ff_factors", "ff_factors_daily.parquet"),
+        )
+
         if path.is_dir():
             dsf_path = path / "crsp_dsf.parquet"
             if not dsf_path.exists():
@@ -234,11 +267,7 @@ class SystematicTradingPipeline:
                     f"Directory {path} does not contain expected 'crsp_dsf.parquet'."
                 )
             tables: dict[str, pd.DataFrame] = {"dsf": pd.read_parquet(dsf_path)}
-            for name, fname in (
-                ("stocknames", "crsp_stocknames.parquet"),
-                ("dsedelist", "crsp_dsedelist.parquet"),
-                ("dsi", "crsp_dsi.parquet"),
-            ):
+            for name, fname in table_files:
                 candidate = path / fname
                 if candidate.exists():
                     tables[name] = pd.read_parquet(candidate)
@@ -251,11 +280,7 @@ class SystematicTradingPipeline:
 
         tables = {"dsf": df_dsf}
         if path.name == "crsp_dsf.parquet":
-            for name, fname in (
-                ("stocknames", "crsp_stocknames.parquet"),
-                ("dsedelist", "crsp_dsedelist.parquet"),
-                ("dsi", "crsp_dsi.parquet"),
-            ):
+            for name, fname in table_files:
                 candidate = path.parent / fname
                 if candidate.exists():
                     tables[name] = pd.read_parquet(candidate)
@@ -264,8 +289,8 @@ class SystematicTradingPipeline:
     def ingest_and_adjust(
         self,
         raw_data: Optional[Union[pd.DataFrame, dict[str, pd.DataFrame]]] = None,
-    ) -> pd.DataFrame:
-        """Step 1: Ingest raw CRSP data, apply delisting adjustments, and filter PIT universe."""
+    ) -> dict[str, Any]:
+        """Step 1: Ingest CRSP/FF tables, apply delisting adjustment, and build PIT Top-500."""
         if raw_data is not None:
             if isinstance(raw_data, pd.DataFrame):
                 tables: dict[str, pd.DataFrame] = {"dsf": raw_data}
@@ -291,196 +316,124 @@ class SystematicTradingPipeline:
             tables = self._load_parquet_or_dir(Path(self.config.data_path))
 
         df_dsf = self._normalize_raw_dsf(tables["dsf"])
-        df_dsedelist = tables.get("dsedelist")
         df_stocknames = tables.get("stocknames")
+        df_dsedelist = tables.get("dsedelist")
+        df_dsi = tables.get("dsi")
+        df_ff = tables.get("ff_factors")
 
-        # Apply CRSP delisting return adjustment when delisting table is available
+        if self.config.require_pit_universe:
+            if df_stocknames is None or df_stocknames.empty:
+                raise ValueError(
+                    "Point-in-Time universe construction requires non-empty 'stocknames' metadata "
+                    "(silent unfiltered fallback is disabled)."
+                )
+            if "shrout" not in df_dsf.columns:
+                raise ValueError(
+                    "Point-in-Time universe construction requires 'shrout' in 'dsf'."
+                )
+
+        if df_ff is None and self.config.risk_free_rate_fallback is None:
+            raise ValueError(
+                "Daily risk-free rate table 'ff_factors' (ff.factors_daily.rf) is required "
+                "unless risk_free_rate_fallback is explicitly specified."
+            )
+
+        unresolved_log = pd.DataFrame()
         if df_dsedelist is not None and not df_dsedelist.empty:
-            logger.info("Applying CRSP delisting return adjustments (%d records).", len(df_dsedelist))
             adjuster = CRSPDelistingAdjuster(
-                exchange_sensitive=self.config.exchange_sensitive_delist
+                exchange_sensitive=self.config.exchange_sensitive_delist,
+                sensitivity=self.config.delisting_sensitivity,
             )
             df_dsf = adjuster.apply_delisting_returns(
                 df_dsf=df_dsf,
                 df_dsedelist=df_dsedelist,
                 df_stocknames=df_stocknames,
             )
+            unresolved_log = adjuster.get_unresolved_audit_log()
         elif "ret_adj" not in df_dsf.columns:
-            logger.info("No delisting table found; defaulting ret_adj = ret.")
             df_dsf["ret_adj"] = df_dsf["ret"]
 
-        # Apply point-in-time annual December reconstitution when stocknames metadata is available
         if df_stocknames is not None and not df_stocknames.empty:
-            if "shrout" not in df_dsf.columns:
-                logger.warning(
-                    "stocknames provided without 'shrout' in dsf; skipping PointInTimeUniverse."
-                )
-            else:
-                universe_engine = PointInTimeUniverse(
-                    df_dsf=df_dsf,
-                    df_stocknames=df_stocknames,
-                    target_size=self.config.target_size,
-                    min_price=self.config.min_price,
-                    min_history_days=self.config.min_history_days,
-                )
-                membership = universe_engine.get_daily_membership()
-                if not membership.empty:
-                    active_idx = membership.index[membership["in_universe"].astype(bool)]
-                    df_indexed = df_dsf.set_index(["date", "permno"]).sort_index()
-                    df_filtered = df_indexed.loc[df_indexed.index.intersection(active_idx)]
-                    logger.info(
-                        "Point-in-time universe filtered panel: %d -> %d rows.",
-                        len(df_dsf),
-                        len(df_filtered),
-                    )
-                    return df_filtered.sort_index()
-                logger.warning(
-                    "PointInTimeUniverse produced empty membership (likely insufficient December "
-                    "reconstitution span); retaining full ingested panel."
-                )
-        else:
-            logger.info(
-                "Standalone dataset mode (no stocknames metadata); retaining all %d observations.",
-                len(df_dsf),
+            universe_engine = PointInTimeUniverse(
+                df_dsf=df_dsf,
+                df_stocknames=df_stocknames,
+                target_size=self.config.target_size,
+                min_price=self.config.min_price,
+                min_history_days=self.config.min_history_days,
+                df_dsi=df_dsi,
             )
+            membership = universe_engine.get_daily_membership()
+            active_idx = membership.index[membership["in_universe"].astype(bool)]
+            df_indexed = df_dsf.set_index(["date", "permno"]).sort_index()
+            market_panel = df_indexed.loc[df_indexed.index.intersection(active_idx)].sort_index()
+        else:
+            market_panel = df_dsf.set_index(["date", "permno"]).sort_index()
 
-        return df_dsf.set_index(["date", "permno"]).sort_index()
+        return {
+            "market_panel": market_panel,
+            "dsi": df_dsi,
+            "ff_factors": df_ff,
+            "delisting_unresolved_log": unresolved_log,
+        }
 
-    def engineer_features(self, panel: pd.DataFrame) -> pd.DataFrame:
-        """Step 2: Generate cumulative return index, raw factors, winsorization, and Z-scores."""
+    def engineer_features(
+        self,
+        market_panel: pd.DataFrame,
+        df_dsi: Optional[pd.DataFrame] = None,
+    ) -> pd.DataFrame:
+        """Step 2: Engineer the exact 5 factors with MAD winsorization, Z-score, and imputation."""
         feature_engine = CrossSectionalFeatureEngine(
             ret_col="ret_adj",
             prc_col="prc",
             vol_col="vol",
+            shrout_col="shrout",
+            df_dsi=df_dsi,
+            mad_k=self.config.mad_k,
+            mad_scale=self.config.mad_scale,
             lower_q=self.config.winsor_quantiles[0],
             upper_q=self.config.winsor_quantiles[1],
         )
-        return feature_engine.generate_feature_panel(panel)
-
-    def _resolve_quantile_params(self, panel: pd.DataFrame) -> tuple[int, int, int, int]:
-        """Resolve effective quantile bucket count and long/short cutoff indices."""
-        counts_per_date = panel.groupby(level="date").size()
-        median_n = int(counts_per_date.median()) if not counts_per_date.empty else 0
-
-        if median_n < 2:
-            raise ValueError(
-                f"Cross-section must contain at least 2 assets per date; observed median N={median_n}."
-            )
-
-        requested_q = self.config.num_quantiles
-        if self.config.auto_adjust_quantiles and median_n < 50:
-            eff_q = max(2, min(3, median_n))
-            if eff_q != requested_q:
-                logger.info(
-                    "Cross-section median size N=%d < 50; dynamically adjusting quantiles %d -> %d.",
-                    median_n,
-                    requested_q,
-                    eff_q,
-                )
-        elif median_n < requested_q:
-            eff_q = max(2, min(3, median_n))
-            logger.warning(
-                "Cross-section median size N=%d < requested num_quantiles=%d; adjusting to %d.",
-                median_n,
-                requested_q,
-                eff_q,
-            )
-        else:
-            eff_q = requested_q
-
-        if self.config.top_quantile is None or self.config.top_quantile >= eff_q or (
-            eff_q != requested_q and self.config.top_quantile == requested_q - 1
-        ):
-            eff_top = eff_q - 1
-        else:
-            eff_top = self.config.top_quantile
-
-        eff_bottom = self.config.bottom_quantile
-        if eff_bottom >= eff_q or eff_bottom == eff_top:
-            eff_bottom = 0 if eff_top != 0 else eff_q - 1
-
-        return median_n, eff_q, eff_top, eff_bottom
+        return feature_engine.generate_feature_panel(market_panel, df_dsi=df_dsi)
 
     def build_targets(
-        self, feat_panel: pd.DataFrame
-    ) -> tuple[pd.DataFrame, dict[str, int]]:
-        """Step 3: Construct execution-lagged forward returns and ordinal quantile targets."""
-        median_n, eff_q, eff_top, eff_bottom = self._resolve_quantile_params(feat_panel)
-
+        self,
+        feature_panel: pd.DataFrame,
+        df_dsi: Optional[pd.DataFrame] = None,
+    ) -> pd.DataFrame:
+        """Step 3: Construct continuous calendar-aligned forward return targets (t+1 -> t+6)."""
         target_builder = ForwardReturnTargetBuilder(
             holding_period=self.config.holding_period,
             execution_lag=self.config.execution_lag,
-            num_quantiles=eff_q,
+            ret_col="ret_adj",
+            df_dsi=df_dsi,
         )
-        target_panel = target_builder.build_target_panel(feat_panel)
-        resolved = {
-            "median_assets_per_date": median_n,
-            "effective_quantiles": eff_q,
-            "top_quantile": eff_top,
-            "bottom_quantile": eff_bottom,
-        }
-        return target_panel, resolved
-
-    def train_and_predict(
-        self, target_panel: pd.DataFrame
-    ) -> tuple[pd.DataFrame, dict[str, Any], WalkForwardModelEngine]:
-        """Step 4: Run purged walk-forward LightGBM training and evaluate daily Spearman IC."""
-        cv = PurgedWalkForwardCV(
-            n_splits=self.config.n_splits,
-            holding_period=int(
-                self.config.purge_holding_period
-                if self.config.purge_holding_period is not None
-                else self.config.holding_period
-            ),
-            embargo_days=self.config.embargo_days,
-            min_train_dates=self.config.min_train_dates,
-        )
-        estimator = lgb.LGBMRegressor(
-            n_estimators=self.config.n_estimators,
-            learning_rate=self.config.learning_rate,
-            max_depth=self.config.max_depth,
-            min_child_samples=self.config.min_child_samples,
-            random_state=self.config.random_state,
-            verbosity=-1,
-        )
-        model_engine = WalkForwardModelEngine(
-            estimator=estimator,
-            cv_splitter=cv,
-            feature_cols=self.config.feature_cols,
-            target_col="target_quantile",
-        )
-        raw_results = model_engine.fit_predict(target_panel)
-        ic_summary = model_engine.evaluate_ic(raw_results)
-        oof_preds = model_engine.get_out_of_fold_predictions(raw_results)
-        return oof_preds, ic_summary, model_engine
+        return target_builder.build_target_panel(feature_panel)
 
     @staticmethod
     def _align_signals_for_execution(
-        oof_preds: pd.DataFrame,
+        preds_df: pd.DataFrame,
         market_panel: pd.DataFrame,
         execution_lag: int,
+        market_dates: pd.DatetimeIndex,
     ) -> pd.DataFrame:
         """Shift signal dates forward by execution_lag trading days and filter active assets."""
-        if execution_lag == 0 or oof_preds.empty:
-            return oof_preds
+        if execution_lag == 0 or preds_df.empty:
+            return preds_df
 
-        market_dates = np.sort(
-            pd.to_datetime(market_panel.index.get_level_values("date").unique()).to_numpy()
-        )
         if len(market_dates) <= execution_lag:
-            return oof_preds.iloc[0:0].copy()
+            return preds_df.iloc[0:0].copy()
 
         date_map = {
             pd.Timestamp(market_dates[i]): pd.Timestamp(market_dates[i + execution_lag])
             for i in range(len(market_dates) - execution_lag)
         }
 
-        lagged = oof_preds.reset_index().copy()
+        lagged = preds_df.reset_index().copy()
         lagged["signal_date"] = pd.to_datetime(lagged["date"])
         lagged["date"] = lagged["signal_date"].map(date_map)
         lagged = lagged.dropna(subset=["date"]).copy()
         if lagged.empty:
-            return oof_preds.iloc[0:0].copy()
+            return preds_df.iloc[0:0].copy()
 
         lagged["date"] = pd.to_datetime(lagged["date"]).astype("datetime64[ns]")
         lagged["permno"] = lagged["permno"].astype("int64")
@@ -492,91 +445,233 @@ class SystematicTradingPipeline:
             active_idx = market_panel.index
         return lagged.loc[lagged.index.intersection(active_idx)].sort_index()
 
-    def allocate_portfolio(
-        self,
-        oof_preds: pd.DataFrame,
-        num_quantiles: int,
-        top_quantile: int,
-        bottom_quantile: int,
-        market_panel: Optional[pd.DataFrame] = None,
-    ) -> pd.DataFrame:
-        """Step 5: Lag signals to execution date (t + execution_lag) and allocate weights."""
-        exec_signals = oof_preds
-        if market_panel is not None and self.config.execution_lag > 0:
-            exec_signals = self._align_signals_for_execution(
-                oof_preds=oof_preds,
-                market_panel=market_panel,
-                execution_lag=self.config.execution_lag,
-            )
+    @staticmethod
+    def _extract_realized_series(
+        sim_output: dict[str, Any],
+        market_dates: pd.DatetimeIndex,
+        col: str = "net_return",
+    ) -> pd.Series:
+        """Map BacktestSimulator position-close step returns onto exact realization dates d_{s+1}."""
+        daily_summary = sim_output["daily_summary"]
+        executed_w = sim_output["executed_weights"]
+        if daily_summary.empty:
+            return pd.Series(dtype="float64", name=col)
 
-        allocator = QuantilePortfolioAllocator(
-            num_quantiles=num_quantiles,
-            top_quantile=top_quantile,
-            bottom_quantile=bottom_quantile,
-            weighting_scheme=self.config.weighting_scheme,
-            gross_leverage=self.config.gross_leverage,
-        )
-        return allocator.allocate(exec_signals)
+        date_to_pos = {pd.Timestamp(d): i for i, d in enumerate(market_dates)}
+        realized_vals: list[float] = []
+        realized_dates: list[pd.Timestamp] = []
 
-    def simulate_backtest(
+        for dt in daily_summary.index:
+            ts = pd.Timestamp(dt)
+            pos = date_to_pos.get(ts)
+            if pos is None:
+                continue
+            has_open_pos = bool(np.any(executed_w.loc[dt].to_numpy(dtype="float64") != 0.0))
+            val = float(daily_summary.loc[dt, col])
+            if not np.isfinite(val):
+                continue
+            if has_open_pos:
+                if pos + 1 < len(market_dates):
+                    realized_dates.append(pd.Timestamp(market_dates[pos + 1]))
+                    realized_vals.append(val)
+            else:
+                # Terminal cohort exit close: net_return = -exit_fee realized on exit date
+                realized_dates.append(ts)
+                realized_vals.append(val)
+
+        if not realized_dates:
+            return pd.Series(dtype="float64", name=col)
+
+        out = pd.Series(realized_vals, index=pd.DatetimeIndex(realized_dates, name="date"), dtype="float64")
+        out = out.groupby(level=0).sum().sort_index()
+        out.name = col
+        return out
+
+    def _simulate_strategy(
         self,
-        weights_panel: pd.DataFrame,
+        preds_df: pd.DataFrame,
         market_panel: pd.DataFrame,
+        market_dates: pd.DatetimeIndex,
+        mode: str,
+        rf_series: Optional[pd.DataFrame],
     ) -> dict[str, Any]:
-        """Step 6: Simulate passive drift, rebalancing turnover, and 3-component friction."""
+        """Allocate signals (t -> t+1 close), run 5-cohort simulator, and attribute excess returns."""
+        exec_signals = self._align_signals_for_execution(
+            preds_df=preds_df,
+            market_panel=market_panel,
+            execution_lag=self.config.execution_lag,
+            market_dates=market_dates,
+        )
+        allocator = QuantilePortfolioAllocator(
+            num_quantiles=self.config.num_quantiles,
+            mode=mode,
+        )
+        weights_panel = allocator.allocate(exec_signals)
+
         cost_model = TransactionCostModel(
             fee_rate=self.config.fee_rate,
+            borrow_rate=self.config.borrow_rate,
+            use_market_impact=self.config.use_market_impact,
             impact_coeff=self.config.impact_coeff,
             aum=self.config.aum,
-            borrow_rate=self.config.borrow_rate,
             max_participation=self.config.max_participation,
             trading_days_per_year=self.config.trading_days_per_year,
         )
         simulator = BacktestSimulator(
             cost_model=cost_model,
+            n_cohorts=self.config.n_cohorts,
+            use_market_impact=self.config.use_market_impact,
             liquidity_mode=self.config.liquidity_mode,
             trading_days_per_year=self.config.trading_days_per_year,
         )
-        return simulator.run(
+        sim_out = simulator.run(
             weights=weights_panel,
             returns=market_panel,
-            daily_volatility=market_panel,
-            adv=market_panel,
+            daily_volatility=market_panel if (self.config.use_market_impact and "vol_63d" in market_panel.columns) else None,
+            adv=None,
             weight_col="weight",
             return_col="ret_adj",
-            volatility_col="vol_21d",
-            adv_col="adv_21d",
-            volatility_is_annualized=True,
         )
 
-    def evaluate_performance(
-        self,
-        sim_output: dict[str, Any],
-        oof_preds: pd.DataFrame,
-        market_panel: pd.DataFrame,
-        num_quantiles: int,
-    ) -> dict[str, Any]:
-        """Step 7: Compute gross vs. net attribution, drawdowns, and optional Alphalens metrics."""
-        attribution_engine = PerformanceAttribution(
-            risk_free_rate=self.config.risk_free_rate,
+        # Map position-date summary returns onto realization dates d_{s+1} for rf & CapWeighted alignment
+        realized_gross = self._extract_realized_series(sim_out, market_dates, col="gross_return")
+        realized_net = self._extract_realized_series(sim_out, market_dates, col="net_return")
+
+        realized_summary = pd.DataFrame(
+            {"gross_return": realized_gross, "net_return": realized_net}
+        ).dropna()
+        for cost_col in ("turnover", "fee_cost", "impact_cost", "borrow_cost", "total_cost"):
+            if cost_col in sim_out["daily_summary"].columns and not realized_summary.empty:
+                cost_s = self._extract_realized_series(sim_out, market_dates, col=cost_col)
+                realized_summary[cost_col] = cost_s.reindex(realized_summary.index).fillna(0.0)
+
+        attr_engine = PerformanceAttribution(
+            risk_free_rate=self.config.risk_free_rate_fallback,
             mar=self.config.mar,
             trading_days_per_year=self.config.trading_days_per_year,
         )
-        attribution = attribution_engine.evaluate(sim_output)
+        attribution = attr_engine.evaluate(realized_summary, rf_series=rf_series)
+        attribution["realized_summary"] = realized_summary
+
+        return {
+            "weights": weights_panel,
+            "simulation": sim_out,
+            "attribution": attribution,
+            "realized_net_returns": realized_net,
+            "realized_gross_returns": realized_gross,
+        }
+
+    def _evaluate_regime(
+        self,
+        regime_name: str,
+        regime_dates: pd.DatetimeIndex,
+        model_preds: dict[str, pd.DataFrame],
+        target_panel: pd.DataFrame,
+        market_dates: pd.DatetimeIndex,
+        rf_series: Optional[pd.DataFrame],
+    ) -> dict[str, Any]:
+        """Run all 5 hypotheses, Cap-Weighted benchmark, bootstrap, and BH/BY FDR for one regime."""
+        regime_start = pd.Timestamp(regime_dates.min())
+        regime_end = pd.Timestamp(regime_dates.max())
+        # Cap-weighted benchmark covers return realization dates following regime entry
+        cw_full = CapWeightedUniverseBenchmark().compute_returns(target_panel)
+        cw_regime = cw_full.loc[
+            (cw_full.index >= regime_start) & (cw_full.index <= market_dates[-1])
+        ]
+
+        # Simulate H_1..H_4 (L/S) and LightGBM Long-Only
+        strat_outputs: dict[str, dict[str, Any]] = {}
+        for key, pred_key, mode in (
+            ("H_1", "momentum", "long_short"),
+            ("H_2", "heuristic", "long_short"),
+            ("H_3", "ridge", "long_short"),
+            ("H_4", "lgbm", "long_short"),
+            ("lgbm_long_only", "lgbm", "long_only"),
+        ):
+            strat_outputs[key] = self._simulate_strategy(
+                preds_df=model_preds[pred_key],
+                market_panel=target_panel,
+                market_dates=market_dates,
+                mode=mode,
+                rf_series=rf_series,
+            )
+
+        # Standalone Cap-Weighted Universe excess return & Sharpe (rf subtracted once)
+        cw_ret_series = cw_regime["cap_weighted_return"].reindex(
+            strat_outputs["lgbm_long_only"]["realized_net_returns"].index
+        ).dropna()
+        cw_attr = PerformanceAttribution(
+            risk_free_rate=self.config.risk_free_rate_fallback,
+            mar=self.config.mar,
+            trading_days_per_year=self.config.trading_days_per_year,
+        ).evaluate(
+            pd.DataFrame({"gross_return": cw_ret_series, "net_return": cw_ret_series}),
+            rf_series=rf_series,
+        )
+
+        # H_5: LightGBM Long-Only Top Quintile minus Top-500 Cap-Weighted (NO second rf subtraction)
+        h5_spread = MultipleTestingEvaluator.build_h5_active_spread(
+            strat_outputs["lgbm_long_only"]["realized_net_returns"],
+            cw_ret_series,
+        )
+
+        hypothesis_series = {
+            "H_1": strat_outputs["H_1"]["realized_net_returns"],
+            "H_2": strat_outputs["H_2"]["realized_net_returns"],
+            "H_3": strat_outputs["H_3"]["realized_net_returns"],
+            "H_4": strat_outputs["H_4"]["realized_net_returns"],
+            "H_5": h5_spread,
+        }
+
+        # Joint Circular Block Bootstrap (on net returns & daily ICs)
+        joint_ret_df = pd.DataFrame(hypothesis_series).dropna(how="any")
+        eval_engine = WalkForwardModelEngine(target_col=f"fwd_ret_{self.config.holding_period}d")
+        ic_summaries: dict[str, dict[str, Any]] = {}
+        ic_series_map: dict[str, pd.Series] = {}
+        for h_id, pred_key in (
+            ("H_1", "momentum"),
+            ("H_2", "heuristic"),
+            ("H_3", "ridge"),
+            ("H_4", "lgbm"),
+        ):
+            pred_df = model_preds[pred_key]
+            if "actual" in pred_df.columns and not pred_df["actual"].isna().all():
+                ic_sum = eval_engine.evaluate_ic(pred_df)
+                ic_summaries[h_id] = ic_sum
+                ic_series_map[h_id] = ic_sum["daily_ic"]
+        if "H_4" in ic_series_map:
+            ic_series_map["H_5"] = ic_series_map["H_4"]
+
+        ic_df = pd.DataFrame(ic_series_map) if ic_series_map else None
+        bootstrap = CircularBlockBootstrap(
+            block_length=self.config.bootstrap_block_length,
+            n_boot=self.config.bootstrap_n_boot,
+            seed=self.config.bootstrap_seed,
+            trading_days_per_year=self.config.trading_days_per_year,
+        )
+        bootstrap_out = bootstrap.run(joint_ret_df, ic_df=ic_df)
+
+        # M = 5 Newey-West HAC (L = 5) + BH & BY FDR
+        fdr_table = MultipleTestingEvaluator(
+            max_lags=self.config.nw_max_lags,
+            fdr_alpha=self.config.fdr_alpha,
+            trading_days_per_year=self.config.trading_days_per_year,
+        ).evaluate_hypotheses(hypothesis_series, require_exact_five=True)
 
         alphalens_summary: Optional[dict[str, Any]] = None
         if self.config.run_alphalens:
             try:
                 adapter = AlphalensAdapter(
                     periods=self.config.alphalens_periods,
-                    quantiles=num_quantiles,
+                    quantiles=self.config.num_quantiles,
                     max_loss=1.0,
+                    run_alphalens=True,
                 )
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore")
                     with redirect_stdout(io.StringIO()):
                         factor_data = adapter.build_factor_data(
-                            oof_preds, market_panel, price_col="cum_ret_index"
+                            model_preds["lgbm"], target_panel, price_col="cum_ret_index"
                         )
                         al_metrics = adapter.compute_factor_metrics(factor_data)
                 alphalens_summary = {
@@ -586,186 +681,134 @@ class SystematicTradingPipeline:
                     "n_clean_observations": int(len(factor_data)),
                 }
             except Exception as exc:
-                logger.warning("Alphalens multi-horizon evaluation skipped: %s", exc)
+                logger.warning("Optional Alphalens evaluation skipped for %s: %s", regime_name, exc)
 
-        attribution["alphalens"] = alphalens_summary
-        return attribution
+        return {
+            "regime": regime_name,
+            "start_date": str(regime_start.date()),
+            "end_date": str(regime_end.date()),
+            "strategies": strat_outputs,
+            "cap_weighted_benchmark": {
+                "returns": cw_ret_series,
+                "attribution": cw_attr,
+            },
+            "hypothesis_series": hypothesis_series,
+            "ic_summaries": ic_summaries,
+            "bootstrap": bootstrap_out,
+            "fdr_table": fdr_table,
+            "alphalens": alphalens_summary,
+        }
 
     def serialize_artifacts(
         self,
         output_dir: Path,
-        oof_preds: pd.DataFrame,
-        weights_panel: pd.DataFrame,
-        sim_output: dict[str, Any],
-        ic_summary: dict[str, Any],
-        attribution: dict[str, Any],
-        effective_params: dict[str, Any],
+        results: dict[str, Any],
     ) -> dict[str, Path]:
-        """Step 8: Persist predictions, weights, daily performance, and JSON telemetry."""
+        """Persist predictions, weights, FDR/bootstrap tables, and JSON summary."""
         output_dir.mkdir(parents=True, exist_ok=True)
+        artifacts: dict[str, Path] = {}
 
-        pred_path = output_dir / "predictions.parquet"
-        weights_path = output_dir / "weights.parquet"
-        perf_path = output_dir / "daily_performance.csv"
-        metrics_path = output_dir / "metrics_summary.json"
+        val_res = results["validation"]
+        lgbm_val_preds = results["model_predictions"]["validation"]["lgbm"]
+        lgbm_val_preds.to_parquet(output_dir / "validation_lgbm_predictions.parquet")
+        artifacts["validation_predictions"] = output_dir / "validation_lgbm_predictions.parquet"
 
-        oof_preds.to_parquet(pred_path)
-        weights_panel.to_parquet(weights_path)
-
-        daily_perf = sim_output["daily_summary"].copy()
-        daily_perf["cum_gross_index"] = attribution["cumulative_gross_index"].reindex(
-            daily_perf.index
+        val_res["strategies"]["H_4"]["weights"].to_parquet(
+            output_dir / "validation_lgbm_ls_weights.parquet"
         )
-        daily_perf["cum_net_index"] = attribution["cumulative_net_index"].reindex(
-            daily_perf.index
-        )
-        daily_perf.to_csv(perf_path)
+        artifacts["validation_weights"] = output_dir / "validation_lgbm_ls_weights.parquet"
 
-        violations_df = sim_output["liquidity_violations"]
-        max_part = float(daily_perf["max_participation_ratio"].max()) if not daily_perf.empty else 0.0
+        val_res["fdr_table"].to_csv(output_dir / "validation_fdr_results.csv")
+        artifacts["validation_fdr"] = output_dir / "validation_fdr_results.csv"
 
-        config_dict = asdict(self.config)
+        val_res["bootstrap"]["summary_table"].to_csv(output_dir / "validation_bootstrap_ci.csv")
+        artifacts["validation_bootstrap"] = output_dir / "validation_bootstrap_ci.csv"
+
+        if results.get("final_test_executed") and "final_test" in results:
+            test_res = results["final_test"]
+            test_res["fdr_table"].to_csv(output_dir / "final_test_fdr_results.csv")
+            artifacts["final_test_fdr"] = output_dir / "final_test_fdr_results.csv"
+            test_res["bootstrap"]["summary_table"].to_csv(output_dir / "final_test_bootstrap_ci.csv")
+            artifacts["final_test_bootstrap"] = output_dir / "final_test_bootstrap_ci.csv"
+
         summary_payload = {
-            "config": config_dict,
-            "effective_params": effective_params,
-            "signal_ic": {
-                "mean_ic": ic_summary["mean_ic"],
-                "std_ic": ic_summary["std_ic"],
-                "icir": ic_summary["icir"],
-                "positive_ic_ratio": ic_summary["positive_ic_ratio"],
-                "n_valid_dates": ic_summary["n_valid_dates"],
-                "fold_metrics": ic_summary.get("fold_metrics"),
+            "config": asdict(self.config),
+            "run_final_test": bool(self.config.run_final_test),
+            "delisting_unresolved_count": int(len(results["delisting_unresolved_log"])),
+            "tuning": {
+                "lgbm_best_params": results["tuning"]["lgbm"]["best_params"],
+                "lgbm_best_n_estimators": results["tuning"]["lgbm"]["best_n_estimators"],
+                "lgbm_dev_mean_ic": results["tuning"]["lgbm"]["best_ic_summary"]["mean_ic"],
+                "ridge_best_alpha": results["tuning"]["ridge"]["best_alpha"],
+                "ridge_dev_mean_ic": results["tuning"]["ridge"]["best_ic_summary"]["mean_ic"],
             },
-            "gross": attribution["gross"],
-            "net": attribution["net"],
-            "cost_decomposition": attribution["cost_decomposition"],
-            "liquidity": {
-                "n_total_violations": int(len(violations_df)),
-                "max_participation_ratio": max_part,
+            "validation": {
+                "start_date": val_res["start_date"],
+                "end_date": val_res["end_date"],
+                "fdr_table": val_res["fdr_table"],
+                "bootstrap": val_res["bootstrap"]["summary_table"],
+                "cap_weighted_net": val_res["cap_weighted_benchmark"]["attribution"]["net"],
+                "strategy_net": {
+                    k: v["attribution"]["net"] for k, v in val_res["strategies"].items()
+                },
             },
-            "alphalens": attribution.get("alphalens"),
+            "final_test": (
+                {
+                    "status": "UNLOCKED",
+                    "start_date": results["final_test"]["start_date"],
+                    "end_date": results["final_test"]["end_date"],
+                    "fdr_table": results["final_test"]["fdr_table"],
+                    "bootstrap": results["final_test"]["bootstrap"]["summary_table"],
+                }
+                if results.get("final_test_executed")
+                else {"status": "LOCKED (run_final_test=False)"}
+            ),
         }
 
+        metrics_path = output_dir / "metrics_summary.json"
         with metrics_path.open("w", encoding="utf-8") as f:
             json.dump(_to_json_safe(summary_payload), f, indent=2, allow_nan=False)
+        artifacts["metrics_summary"] = metrics_path
 
-        return {
-            "predictions": pred_path,
-            "weights": weights_path,
-            "daily_performance": perf_path,
-            "metrics_summary": metrics_path,
-        }
+        return artifacts
 
-    @staticmethod
-    def _fmt_pct(val: float, decimals: int = 2) -> str:
-        return f"{val * 100:.{decimals}f}%" if np.isfinite(val) else "N/A"
-
-    @staticmethod
-    def _fmt_num(val: float, decimals: int = 4) -> str:
-        return f"{val:.{decimals}f}" if np.isfinite(val) else "N/A"
-
-    def format_tear_sheet(
-        self,
-        oof_preds: pd.DataFrame,
-        ic_summary: dict[str, Any],
-        sim_output: dict[str, Any],
-        attribution: dict[str, Any],
-        effective_params: dict[str, Any],
-        artifacts: dict[str, Path],
-    ) -> str:
-        """Render an institutional ASCII tear sheet summarizing IC, risk, and friction."""
-        daily_summary = sim_output["daily_summary"]
-        if not daily_summary.empty:
-            start_str = daily_summary.index.min().strftime("%Y-%m-%d")
-            end_str = daily_summary.index.max().strftime("%Y-%m-%d")
-        else:
-            dates = oof_preds.index.get_level_values("date")
-            start_str = dates.min().strftime("%Y-%m-%d")
-            end_str = dates.max().strftime("%Y-%m-%d")
-        n_assets = effective_params["median_assets_per_date"]
-        eff_q = effective_params["effective_quantiles"]
-        eff_top = effective_params["top_quantile"]
-        eff_bot = effective_params["bottom_quantile"]
-
-        gross = attribution["gross"]
-        net = attribution["net"]
-        cost = attribution["cost_decomposition"]
-        n_viol = len(sim_output["liquidity_violations"])
-        max_part = float(daily_summary["max_participation_ratio"].max()) if not daily_summary.empty else 0.0
-
-        width = 78
+    def format_tear_sheet(self, results: dict[str, Any]) -> str:
+        """Render an ASCII summary report covering tuning, quarantined val, and FDR."""
+        val_res = results["validation"]
+        fdr_df = val_res["fdr_table"]
+        width = 82
         border = "=" * width
         divider = "-" * width
 
         lines = [
             border,
-            "SYSTEMATIC CROSS-SECTIONAL EQUITY ALPHA - INSTITUTIONAL TEAR SHEET".center(width),
+            "PHASE 3.5 CROSS-SECTIONAL EQUITY ALPHA - AUDIT TEAR SHEET".center(width),
             border,
-            f"  Evaluation Window : {start_str} to {end_str} ({gross['n_days']} active days)",
-            f"  Cross-Section     : Median N={n_assets} assets/day | Quantiles={eff_q} (L:{eff_top} / S:{eff_bot})",
-            f"  Strategy Setup    : Horizon={self.config.holding_period}D | Lag={self.config.execution_lag}D | Splits={self.config.n_splits} | AUM=${self.config.aum:,.0f}",
+            f"  Dev Tuning        : {self.config.dev_start} to {self.config.dev_end} (4 folds: 2018-2021)",
+            f"  Quarantined Val   : {val_res['start_date']} to {val_res['end_date']}",
+            f"  2024 Final Test   : {'UNLOCKED' if results.get('final_test_executed') else 'LOCKED (default)'}",
+            f"  Portfolio Setup   : q={self.config.num_quantiles} | {self.config.n_cohorts} Cohorts | "
+            f"Fee={self.config.fee_rate * 1e4:.1f}bps | Borrow={self.config.borrow_rate * 1e4:.0f}bps | "
+            f"Impact={'ON' if self.config.use_market_impact else 'OFF'}",
             divider,
-            "  1. WALK-FORWARD SIGNAL EFFICACY (OUT-OF-FOLD SPEARMAN IC)",
+            "  1. DEVELOPMENT TUNING (2018-2021 OOS SPEARMAN IC)",
             divider,
-            f"  Mean Daily IC     : {self._fmt_num(ic_summary['mean_ic'], 4):>10}    IC Std (Daily)  : {self._fmt_num(ic_summary['std_ic'], 4):>10}",
-            f"  ICIR (Daily)      : {self._fmt_num(ic_summary['icir'], 4):>10}    Positive IC %   : {self._fmt_pct(ic_summary['positive_ic_ratio'], 2):>10}",
+            f"  LightGBM Best     : {results['tuning']['lgbm']['best_params']} | "
+            f"trees={results['tuning']['lgbm']['best_n_estimators']} | "
+            f"mean_IC={results['tuning']['lgbm']['best_ic_summary']['mean_ic']:.4f}",
+            f"  Ridge Best        : alpha={results['tuning']['ridge']['best_alpha']} | "
+            f"mean_IC={results['tuning']['ridge']['best_ic_summary']['mean_ic']:.4f}",
+            divider,
+            "  2. QUARANTINED VALIDATION (M = 5 ONE-SIDED HAC L=5 + BH/BY FDR)",
+            divider,
+            f"  {'Hyp':<5} {'AnnMean':>10} {'HAC_t':>8} {'p_nom':>9} {'BH_p':>9} {'BY_p':>9} {'BH_Rej':>7}",
         ]
-
-        fold_df = ic_summary.get("fold_metrics")
-        if isinstance(fold_df, pd.DataFrame) and not fold_df.empty:
-            lines.append("  Fold Breakdown    :")
-            for _, row in fold_df.iterrows():
-                lines.append(
-                    f"    Fold {int(row['fold']):<2d}         : Mean IC={self._fmt_num(row['mean_ic'], 4):>8} | "
-                    f"ICIR={self._fmt_num(row['icir'], 4):>8} | Pos={self._fmt_pct(row['positive_ic_ratio'], 1):>6} "
-                    f"({int(row['n_valid_dates'])}d)"
-                )
-
-        lines.extend(
-            [
-                divider,
-                "  2. PORTFOLIO PERFORMANCE ATTRIBUTION (GROSS VS. NET)",
-                divider,
-                f"  {'Metric':<30} {'Gross':>18} {'Net':>18}",
-                f"  {'-' * 30} {'-' * 18} {'-' * 18}",
-                f"  {'Cumulative Return':<30} {self._fmt_pct(gross['cumulative_return']):>18} {self._fmt_pct(net['cumulative_return']):>18}",
-                f"  {'Annualized Return':<30} {self._fmt_pct(gross['annualized_return']):>18} {self._fmt_pct(net['annualized_return']):>18}",
-                f"  {'Annualized Volatility':<30} {self._fmt_pct(gross['annualized_volatility']):>18} {self._fmt_pct(net['annualized_volatility']):>18}",
-                f"  {'Sharpe Ratio':<30} {self._fmt_num(gross['sharpe_ratio'], 3):>18} {self._fmt_num(net['sharpe_ratio'], 3):>18}",
-                f"  {'Sortino Ratio':<30} {self._fmt_num(gross['sortino_ratio'], 3):>18} {self._fmt_num(net['sortino_ratio'], 3):>18}",
-                f"  {'Max Drawdown':<30} {self._fmt_pct(gross['max_drawdown']):>18} {self._fmt_pct(net['max_drawdown']):>18}",
-                f"  {'Calmar Ratio':<30} {self._fmt_num(gross['calmar_ratio'], 3):>18} {self._fmt_num(net['calmar_ratio'], 3):>18}",
-                f"  {'Daily Hit Rate':<30} {self._fmt_pct(gross['hit_rate']):>18} {self._fmt_pct(net['hit_rate']):>18}",
-                divider,
-                "  3. TURNOVER, FRICTION DRAG & LIQUIDITY TELEMETRY",
-                divider,
-                f"  Mean Daily Turnover : {self._fmt_pct(cost['mean_daily_turnover']):>10}    Annualized Turn : {self._fmt_pct(cost['annualized_turnover'], 1):>10}",
-                f"  Linear Fee Drag/yr  : {self._fmt_num(cost['annualized_fee_drag_bps'], 1):>7} bps    Market Impact/yr: {self._fmt_num(cost['annualized_impact_drag_bps'], 1):>7} bps",
-                f"  Short Borrow Drag/yr: {self._fmt_num(cost['annualized_borrow_drag_bps'], 1):>7} bps    Total Cost Drag : {self._fmt_num(cost['annualized_total_cost_drag_bps'], 1):>7} bps",
-                f"  ADV Limit Breaches  : {n_viol:>10d}    Max Participation: {self._fmt_pct(max_part, 2):>9}",
-            ]
-        )
-
-        al_summary = attribution.get("alphalens")
-        if al_summary and al_summary.get("mean_ic_by_horizon"):
-            horizons_str = " | ".join(
-                f"{k}: {self._fmt_num(v, 4)}"
-                for k, v in al_summary["mean_ic_by_horizon"].items()
+        for h_id, row in fdr_df.iterrows():
+            lines.append(
+                f"  {h_id:<5} {row['annualized_mean'] * 100:>9.2f}% {row['t_stat']:>8.3f} "
+                f"{row['p_value']:>9.4f} {row['bh_adj_p']:>9.4f} {row['by_adj_p']:>9.4f} "
+                f"{str(bool(row['bh_reject'])):>7}"
             )
-            lines.extend(
-                [
-                    divider,
-                    "  4. ALPHALENS MULTI-HORIZON IC",
-                    divider,
-                    f"  {horizons_str}",
-                ]
-            )
-
-        if artifacts:
-            lines.extend([divider, "  5. EXPORTED ARTIFACTS", divider])
-            for name, path in artifacts.items():
-                lines.append(f"  {name:<18}: {path}")
-
         lines.append(border)
         return "\n".join(lines)
 
@@ -773,92 +816,155 @@ class SystematicTradingPipeline:
         self,
         raw_data: Optional[Union[pd.DataFrame, dict[str, pd.DataFrame]]] = None,
     ) -> dict[str, Any]:
-        """Execute all 8 stages of the systematic cross-sectional trading pipeline."""
-        logger.info("[Step 1/8] Ingesting market data and applying delisting/universe filters...")
-        market_panel = self.ingest_and_adjust(raw_data=raw_data)
+        """Execute the full Phase 3.5 research pipeline."""
+        logger.info("[Step 1/7] Ingesting CRSP/FF tables, delisting adjustments, and PIT Top-500...")
+        ingested = self.ingest_and_adjust(raw_data=raw_data)
+        market_panel = ingested["market_panel"]
+        df_dsi = ingested["dsi"]
+        df_ff = ingested["ff_factors"]
 
-        logger.info("[Step 2/8] Engineering cross-sectional features and Z-scores...")
-        feature_panel = self.engineer_features(market_panel)
+        logger.info("[Step 2/7] Engineering exact 5-factor panel with MAD winsorization & Z-scoring...")
+        feature_panel = self.engineer_features(market_panel, df_dsi=df_dsi)
 
-        logger.info("[Step 3/8] Building non-anticipatory forward return quantile targets...")
-        target_panel, effective_params = self.build_targets(feature_panel)
+        logger.info("[Step 3/7] Building continuous calendar-aligned forward targets (t+1 -> t+6)...")
+        target_panel = self.build_targets(feature_panel, df_dsi=df_dsi)
 
-        logger.info(
-            "[Step 4/8] Running %d-fold purged walk-forward LightGBM validation...",
-            self.config.n_splits,
-        )
-        oof_preds, ic_summary, model_engine = self.train_and_predict(target_panel)
-
-        logger.info(
-            "[Step 5/8] Allocating dollar-neutral quantile portfolio (K=%d, L=%d, S=%d, lag=%dD)...",
-            effective_params["effective_quantiles"],
-            effective_params["top_quantile"],
-            effective_params["bottom_quantile"],
-            self.config.execution_lag,
-        )
-        weights_panel = self.allocate_portfolio(
-            oof_preds,
-            num_quantiles=effective_params["effective_quantiles"],
-            top_quantile=effective_params["top_quantile"],
-            bottom_quantile=effective_params["bottom_quantile"],
-            market_panel=target_panel,
-        )
-
-        logger.info(
-            "[Step 6/8] Simulating drift-adjusted execution & transaction costs (AUM=$%s)...",
-            f"{self.config.aum:,.0f}",
-        )
-        sim_output = self.simulate_backtest(weights_panel, target_panel)
-
-        logger.info("[Step 7/8] Computing gross vs. net performance attribution...")
-        attribution = self.evaluate_performance(
-            sim_output=sim_output,
-            oof_preds=oof_preds,
-            market_panel=target_panel,
-            num_quantiles=effective_params["effective_quantiles"],
-        )
-
-        artifacts: dict[str, Path] = {}
-        if self.config.save_artifacts:
-            logger.info("[Step 8/8] Serializing pipeline artifacts to %s...", self.config.output_dir)
-            artifacts = self.serialize_artifacts(
-                output_dir=Path(self.config.output_dir),
-                oof_preds=oof_preds,
-                weights_panel=weights_panel,
-                sim_output=sim_output,
-                ic_summary=ic_summary,
-                attribution=attribution,
-                effective_params=effective_params,
+        if df_dsi is not None and not df_dsi.empty and "date" in df_dsi.columns:
+            market_dates = pd.DatetimeIndex(
+                np.sort(
+                    np.union1d(
+                        pd.to_datetime(df_dsi["date"].dropna().unique()).to_numpy(),
+                        pd.to_datetime(target_panel.index.get_level_values("date").unique()).to_numpy(),
+                    )
+                )
             )
         else:
-            logger.info("[Step 8/8] Artifact serialization skipped (save_artifacts=False).")
+            market_dates = pd.DatetimeIndex(
+                np.sort(target_panel.index.get_level_values("date").unique())
+            )
 
-        tear_sheet = self.format_tear_sheet(
-            oof_preds=oof_preds,
-            ic_summary=ic_summary,
-            sim_output=sim_output,
-            attribution=attribution,
-            effective_params=effective_params,
-            artifacts=artifacts,
+        splitter = ResearchScheduleSplitter(
+            dev_start=self.config.dev_start,
+            dev_end=self.config.dev_end,
+            dev_val_years=self.config.dev_val_years,
+            val_start=self.config.val_start,
+            val_end=self.config.val_end,
+            test_start=self.config.test_start,
+            test_end=self.config.test_end,
+            purge_days=self.config.purge_days,
+            calendar_dates=market_dates,
         )
-        if self.config.print_report:
-            print(tear_sheet)
 
-        return {
+        target_col = f"fwd_ret_{self.config.holding_period}d"
+        logger.info("[Step 4/7] Tuning LightGBM and Ridge on 2015-2021 dev folds (2018-2021)...")
+        lgb_tuner = ConstrainedLightGBMTuner(
+            depth_leaves_grid=self.config.lgb_depth_leaves_grid,
+            min_child_samples_grid=self.config.lgb_min_child_samples_grid,
+            learning_rate_grid=self.config.lgb_learning_rate_grid,
+            n_estimators=self.config.lgb_n_estimators,
+            early_stopping_rounds=self.config.lgb_early_stopping_rounds,
+            target_col=target_col,
+            random_state=self.config.random_state,
+            n_jobs=self.config.n_jobs,
+        )
+        lgb_tune_out = lgb_tuner.tune(target_panel, splitter=splitter)
+
+        ridge_tuner = RidgeTuner(
+            alphas=self.config.ridge_alphas,
+            target_col=target_col,
+        )
+        ridge_tune_out = ridge_tuner.tune(target_panel, splitter=splitter)
+
+        mom_bench = StandaloneMomentumBenchmark(target_col=target_col)
+        heur_bench = AlignedFiveFactorHeuristic(target_col=target_col)
+
+        # Quarantined Validation (2022-2023)
+        logger.info("[Step 5/7] Evaluating frozen models & benchmarks on quarantined 2022-2023 validation...")
+        v_train_idx, v_val_idx = splitter.get_quarantined_val_split(target_panel)
+        val_slice = target_panel.iloc[v_val_idx]
+        val_dates = pd.DatetimeIndex(np.sort(val_slice.index.get_level_values("date").unique()))
+
+        lgb_val = lgb_tuner.fit_frozen_and_predict(target_panel, v_train_idx, v_val_idx)
+        ridge_val = ridge_tuner.fit_frozen_and_predict(target_panel, v_train_idx, v_val_idx)
+        mom_val = mom_bench.predict(val_slice)
+        heur_val = heur_bench.predict(val_slice)
+
+        val_model_preds = {
+            "momentum": mom_val,
+            "heuristic": heur_val,
+            "ridge": ridge_val["predictions"],
+            "lgbm": lgb_val["predictions"],
+        }
+        val_results = self._evaluate_regime(
+            regime_name="validation",
+            regime_dates=val_dates,
+            model_preds=val_model_preds,
+            target_panel=target_panel,
+            market_dates=market_dates,
+            rf_series=df_ff,
+        )
+
+        results: dict[str, Any] = {
             "config": self.config,
-            "effective_params": effective_params,
             "market_panel": market_panel,
             "feature_panel": feature_panel,
             "target_panel": target_panel,
-            "predictions": oof_preds,
-            "ic_summary": ic_summary,
-            "model_engine": model_engine,
-            "weights": weights_panel,
-            "simulation": sim_output,
-            "attribution": attribution,
-            "artifacts": artifacts,
-            "tear_sheet": tear_sheet,
+            "delisting_unresolved_log": ingested["delisting_unresolved_log"],
+            "tuning": {
+                "lgbm": lgb_tune_out,
+                "ridge": ridge_tune_out,
+            },
+            "model_predictions": {
+                "validation": val_model_preds,
+            },
+            "validation": val_results,
+            "final_test_executed": False,
         }
+
+        # Untouched Final Test (2024-01-02 to 2024-12-20) - strictly gated by run_final_test
+        if self.config.run_final_test:
+            logger.info("[Step 6/7] UNLOCKED: Evaluating frozen models on 2024 final test set...")
+            t_train_idx, t_test_idx = splitter.get_final_test_split(target_panel)
+            test_slice = target_panel.iloc[t_test_idx]
+            test_dates = pd.DatetimeIndex(
+                np.sort(test_slice.index.get_level_values("date").unique())
+            )
+            lgb_test = lgb_tuner.fit_frozen_and_predict(target_panel, t_train_idx, t_test_idx)
+            ridge_test = ridge_tuner.fit_frozen_and_predict(target_panel, t_train_idx, t_test_idx)
+            mom_test = mom_bench.predict(test_slice)
+            heur_test = heur_bench.predict(test_slice)
+
+            test_model_preds = {
+                "momentum": mom_test,
+                "heuristic": heur_test,
+                "ridge": ridge_test["predictions"],
+                "lgbm": lgb_test["predictions"],
+            }
+            results["model_predictions"]["final_test"] = test_model_preds
+            results["final_test"] = self._evaluate_regime(
+                regime_name="final_test",
+                regime_dates=test_dates,
+                model_preds=test_model_preds,
+                target_panel=target_panel,
+                market_dates=market_dates,
+                rf_series=df_ff,
+            )
+            results["final_test_executed"] = True
+        else:
+            logger.info("[Step 6/7] 2024 Final Test is LOCKED (run_final_test=False).")
+
+        artifacts: dict[str, Path] = {}
+        if self.config.save_artifacts:
+            logger.info("[Step 7/7] Serializing Phase 3.5 artifacts to %s...", self.config.output_dir)
+            artifacts = self.serialize_artifacts(Path(self.config.output_dir), results)
+        results["artifacts"] = artifacts
+
+        tear_sheet = self.format_tear_sheet(results)
+        results["tear_sheet"] = tear_sheet
+        if self.config.print_report:
+            print(tear_sheet)
+
+        return results
 
 
 CrossSectionalAlphaPipeline = SystematicTradingPipeline

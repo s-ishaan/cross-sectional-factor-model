@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-Institutional CLI Runner for the Systematic Cross-Sectional Equity Alpha Pipeline.
+CLI Runner for the Phase 3.5 Systematic Cross-Sectional Equity Alpha Pipeline.
 
 Usage example:
-    python main.py --data raw_crsp_data.parquet --output reports/ --aum 100000000 --splits 5
+    python main.py --data data/raw --output reports/
+    python main.py --data data/raw --output reports/ --run-final-test
 """
 
 from __future__ import annotations
@@ -18,21 +19,21 @@ from src.pipeline import PipelineConfig, SystematicTradingPipeline
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Construct the CLI argument parser."""
+    """Construct the Phase 3.5 CLI argument parser."""
     parser = argparse.ArgumentParser(
-        description="Execute the end-to-end Systematic Cross-Sectional Equity Alpha Pipeline.",
+        description="Execute the Phase 3.5 Systematic Cross-Sectional Equity Alpha Pipeline.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument(
         "--data",
         type=str,
-        default="raw_crsp_data.parquet",
-        help="Path to local CRSP Parquet file or WRDS cache directory.",
+        default="data/raw",
+        help="Path to local WRDS Parquet directory (crsp_dsf, stocknames, dsedelist, dsi, ff_factors).",
     )
     parser.add_argument(
         "--wrds",
         action="store_true",
-        help="Download fresh CRSP tables from WRDS via WRDSFetcher instead of reading --data.",
+        help="Download fresh CRSP & Fama-French tables from WRDS via WRDSFetcher.",
     )
     parser.add_argument(
         "--wrds-username",
@@ -56,59 +57,78 @@ def build_parser() -> argparse.ArgumentParser:
         "--output",
         type=str,
         default="reports/",
-        help="Directory to export strategy reports, weights, predictions, and metrics.",
+        help="Directory to export predictions, weights, bootstrap CIs, FDR tables, and JSON telemetry.",
     )
     parser.add_argument(
-        "--holding-period",
+        "--delisting-sensitivity",
+        type=str,
+        choices=("shumway", "-100%", "0%", "pessimistic", "optimistic"),
+        default="shumway",
+        help="Missing DLRET sensitivity mode.",
+    )
+    parser.add_argument(
+        "--quantiles",
         type=int,
         default=5,
-        help="Forward holding horizon in trading days (and CV purge gap).",
+        help="Number of cross-sectional quantile buckets (5 primary; 10 sensitivity).",
     )
     parser.add_argument(
-        "--execution-lag",
-        type=int,
-        default=1,
-        help="Trading-day lag between signal close (t) and execution close (t + lag).",
+        "--fee-bps",
+        type=float,
+        default=5.0,
+        help="One-way linear fee rate c in bps (Cost_t = 2c * Turnover_t).",
+    )
+    parser.add_argument(
+        "--borrow-bps",
+        type=float,
+        default=50.0,
+        help="Annualized short borrow rate b in bps (drag = 0.5 * b / 252).",
+    )
+    parser.add_argument(
+        "--use-market-impact",
+        action="store_true",
+        help="Enable optional Almgren-Chriss market impact and ADV participation guards (disabled by default).",
     )
     parser.add_argument(
         "--aum",
         type=float,
         default=100_000_000.0,
-        help="Portfolio assets under management (AUM) in USD.",
-    )
-    parser.add_argument(
-        "--splits",
-        type=int,
-        default=5,
-        help="Number of purged expanding walk-forward CV splits.",
-    )
-    parser.add_argument(
-        "--quantiles",
-        type=int,
-        default=None,
-        help=(
-            "Number of quantile buckets (defaults to 10 for broad universes, "
-            "dynamically adjusting to 3 when cross-section N < 50)."
-        ),
-    )
-    parser.add_argument(
-        "--weighting-scheme",
-        type=str,
-        choices=("equal", "rank_weighted"),
-        default="equal",
-        help="Intra-leg portfolio weighting rule.",
+        help="Portfolio assets under management (AUM) in USD (used only if --use-market-impact).",
     )
     parser.add_argument(
         "--liquidity-mode",
         type=str,
-        choices=("warn", "cap", "ignore"),
-        default="warn",
-        help="Behavior when single-day trade notional exceeds max ADV participation.",
+        choices=("ignore", "warn", "cap"),
+        default="ignore",
+        help="ADV guard behavior when --use-market-impact is enabled.",
     )
     parser.add_argument(
-        "--no-alphalens",
+        "--bootstrap-block",
+        type=int,
+        default=5,
+        help="Circular Block Bootstrap block length b (5 primary; 10 or 21 sensitivity).",
+    )
+    parser.add_argument(
+        "--bootstrap-reps",
+        type=int,
+        default=10_000,
+        help="Number of Circular Block Bootstrap replications M.",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Random seed for reproducible modeling and Circular Block Bootstrap.",
+    )
+    parser.add_argument(
+        "--run-final-test",
         action="store_true",
-        help="Skip optional Alphalens multi-horizon factor attribution.",
+        help="Unlock evaluation on the 2024 final test set (locked by default).",
+    )
+    parser.add_argument(
+        "--run-alphalens",
+        action="store_true",
+        help="Run optional Alphalens diagnostics (disabled by default).",
     )
     parser.add_argument(
         "--quiet",
@@ -136,7 +156,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     logger = logging.getLogger("main")
 
     try:
-        explicit_quantiles = args.quantiles is not None
         config = PipelineConfig(
             data_path=Path(args.data),
             use_wrds=bool(args.wrds),
@@ -144,16 +163,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             start_date=args.start_date,
             end_date=args.end_date,
             output_dir=Path(args.output),
-            holding_period=int(args.holding_period),
-            execution_lag=int(args.execution_lag),
-            purge_holding_period=int(args.holding_period),
+            delisting_sensitivity=args.delisting_sensitivity,
+            num_quantiles=int(args.quantiles),
+            fee_rate=float(args.fee_bps) * 1e-4,
+            borrow_rate=float(args.borrow_bps) * 1e-4,
+            use_market_impact=bool(args.use_market_impact),
             aum=float(args.aum),
-            n_splits=int(args.splits),
-            num_quantiles=int(args.quantiles) if explicit_quantiles else 10,
-            auto_adjust_quantiles=not explicit_quantiles,
-            weighting_scheme=args.weighting_scheme,
             liquidity_mode=args.liquidity_mode,
-            run_alphalens=not bool(args.no_alphalens),
+            bootstrap_block_length=int(args.bootstrap_block),
+            bootstrap_n_boot=int(args.bootstrap_reps),
+            bootstrap_seed=int(args.seed),
+            random_state=int(args.seed),
+            run_final_test=bool(args.run_final_test),
+            run_alphalens=bool(args.run_alphalens),
             print_report=not bool(args.quiet),
         )
         pipeline = SystematicTradingPipeline(config=config)

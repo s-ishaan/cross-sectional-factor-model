@@ -1,9 +1,12 @@
 """
-Dollar-Neutral Quantile Portfolio Allocation Engine.
+Quantile Portfolio Allocation Engine (Option B Long-Short & Long-Only).
 
-Maps cross-sectional alpha predictions (e.g., out-of-fold ML scores or percentile ranks)
-into strictly dollar-neutral long/short portfolio weights with configurable quantile
-cutoffs and equal or rank-proportional intra-leg weighting.
+Maps cross-sectional alpha predictions into equal-weighted quantile portfolios:
+    - Primary num_quantiles = 5 (with q = 10 sensitivity support).
+    - Option B Long-Short (100% Gross Exposure): +50% Long (top quantile) /
+      -50% Short (bottom quantile), denominator = Total Equity (NAV = 1.0),
+      producing daily spread 0.5 * (R_L - R_S).
+    - Long-Only Top Quintile: +100% Long (top quantile), 0% Short (0 borrow drag).
 """
 
 from __future__ import annotations
@@ -15,15 +18,17 @@ import pandas as pd
 
 
 class QuantilePortfolioAllocator:
-    """Constructs dollar-neutral long/short portfolios from quantile alpha sorts."""
+    """Constructs Option B Long-Short or Long-Only quantile portfolios."""
 
-    VALID_SCHEMES: tuple[str, ...] = ("equal", "rank_weighted")
+    VALID_MODES: tuple[str, ...] = ("long_short", "long_only")
+    VALID_SCHEMES: tuple[str, ...] = ("equal",)
 
     def __init__(
         self,
-        num_quantiles: int = 10,
+        num_quantiles: int = 5,
         top_quantile: Optional[int] = None,
         bottom_quantile: int = 0,
+        mode: str = "long_short",
         weighting_scheme: str = "equal",
         signal_col: Optional[str] = None,
         gross_leverage: float = 1.0,
@@ -31,15 +36,16 @@ class QuantilePortfolioAllocator:
         """Initialize the quantile portfolio allocator.
 
         Args:
-            num_quantiles: Number of cross-sectional quantile buckets (default: 10).
+            num_quantiles: Number of cross-sectional quantile buckets (default: 5).
             top_quantile: Long bucket index in [0, num_quantiles - 1]. Defaults to
-                num_quantiles - 1 (e.g., decile 9 for 10 quantiles).
+                num_quantiles - 1.
             bottom_quantile: Short bucket index in [0, num_quantiles - 1] (default: 0).
-            weighting_scheme: Intra-leg weighting rule: 'equal' or 'rank_weighted'.
-            signal_col: Explicit prediction column name. When None, automatically
-                selects 'predicted_rank' if present, falling back to 'pred'.
-            gross_leverage: Total gross exposure sum(|w_t|) (default: 1.0, giving
-                +0.5 long sum and -0.5 short sum).
+            mode: Portfolio construction mode: 'long_short' (Option B: +50% L / -50% S)
+                or 'long_only' (+100% L / 0% S).
+            weighting_scheme: Intra-leg weighting rule (default: 'equal').
+            signal_col: Explicit prediction column name. When None, selects
+                'predicted_rank' if present, falling back to 'pred'.
+            gross_leverage: Total gross exposure sum(|w_t|) (default: 1.0).
         """
         if num_quantiles < 2:
             raise ValueError("num_quantiles must be >= 2.")
@@ -54,8 +60,10 @@ class QuantilePortfolioAllocator:
             raise ValueError(
                 f"top_quantile must be in [0, {num_quantiles - 1}]; got {resolved_top}."
             )
-        if resolved_top == resolved_bottom:
-            raise ValueError("top_quantile and bottom_quantile must be distinct.")
+        if mode not in self.VALID_MODES:
+            raise ValueError(f"mode must be one of {self.VALID_MODES}; got '{mode}'.")
+        if mode == "long_short" and resolved_top == resolved_bottom:
+            raise ValueError("top_quantile and bottom_quantile must be distinct in long_short mode.")
         if weighting_scheme not in self.VALID_SCHEMES:
             raise ValueError(
                 f"weighting_scheme must be one of {self.VALID_SCHEMES}; got '{weighting_scheme}'."
@@ -66,6 +74,7 @@ class QuantilePortfolioAllocator:
         self.num_quantiles = int(num_quantiles)
         self.top_quantile = resolved_top
         self.bottom_quantile = resolved_bottom
+        self.mode = mode
         self.weighting_scheme = weighting_scheme
         self.signal_col = signal_col
         self.gross_leverage = float(gross_leverage)
@@ -137,25 +146,22 @@ class QuantilePortfolioAllocator:
     ) -> pd.Series:
         weights = pd.Series(0.0, index=signal_cs.index, dtype="float64")
         long_mask = (quantile_cs == self.top_quantile) & signal_cs.notna()
-        short_mask = (quantile_cs == self.bottom_quantile) & signal_cs.notna()
-
         n_long = int(long_mask.sum())
+
+        if self.mode == "long_only":
+            if n_long == 0:
+                return weights
+            weights.loc[long_mask] = self.gross_leverage / n_long
+            return weights
+
+        short_mask = (quantile_cs == self.bottom_quantile) & signal_cs.notna()
         n_short = int(short_mask.sum())
         if n_long == 0 or n_short == 0:
             return weights
 
         leg_exposure = 0.5 * self.gross_leverage
-        if self.weighting_scheme == "equal":
-            weights.loc[long_mask] = leg_exposure / n_long
-            weights.loc[short_mask] = -leg_exposure / n_short
-        else:
-            # Higher signal gets strictly higher positive weight in the long leg;
-            # lower signal gets strictly more negative weight in the short leg.
-            long_ranks = signal_cs.loc[long_mask].rank(method="average", ascending=True)
-            short_ranks = signal_cs.loc[short_mask].rank(method="average", ascending=False)
-            weights.loc[long_mask] = leg_exposure * (long_ranks / long_ranks.sum())
-            weights.loc[short_mask] = -leg_exposure * (short_ranks / short_ranks.sum())
-
+        weights.loc[long_mask] = leg_exposure / n_long
+        weights.loc[short_mask] = -leg_exposure / n_short
         return weights
 
     def allocate(
@@ -163,18 +169,7 @@ class QuantilePortfolioAllocator:
         predictions_df: pd.DataFrame,
         signal_col: Optional[str] = None,
     ) -> pd.DataFrame:
-        """Map cross-sectional predictions to dollar-neutral long/short weights.
-
-        Args:
-            predictions_df: DataFrame indexed by ['date', 'permno'] (or containing them
-                as columns) with 'predicted_rank' or 'pred'.
-            signal_col: Optional override for prediction signal column.
-
-        Returns:
-            DataFrame copy preserving input layout with added 'quantile' and 'weight'
-            columns. On every active date, long weights sum to +0.5 * gross_leverage
-            and short weights sum to -0.5 * gross_leverage.
-        """
+        """Map cross-sectional predictions to Option B Long-Short or Long-Only weights."""
         panel, was_multiindex = self._normalize_panel(predictions_df)
 
         if panel.empty:

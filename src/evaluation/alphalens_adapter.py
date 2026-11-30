@@ -16,9 +16,10 @@ import pandas as pd
 
 
 class AlphalensAdapter:
-    """Formats model predictions and pricing panels for multi-horizon Alphalens analysis."""
+    """Optional diagnostic adapter formatting predictions for Alphalens analysis."""
 
     DEFAULT_PERIODS: tuple[int, ...] = (1, 5, 10)
+    DEFAULT_RUN_ALPHALENS: bool = False
 
     def __init__(
         self,
@@ -27,6 +28,7 @@ class AlphalensAdapter:
         filter_zscore: Optional[float] = None,
         max_loss: float = 0.35,
         zero_aware: bool = False,
+        run_alphalens: bool = DEFAULT_RUN_ALPHALENS,
     ) -> None:
         """Initialize the Alphalens adapter.
 
@@ -50,6 +52,7 @@ class AlphalensAdapter:
         self.filter_zscore = filter_zscore
         self.max_loss = float(max_loss)
         self.zero_aware = bool(zero_aware)
+        self.run_alphalens = bool(run_alphalens)
 
     @staticmethod
     def prepare_factor(
