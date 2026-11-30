@@ -8,7 +8,7 @@ This repository implements an institutional-grade quantitative equity research p
 
 To eliminate data snooping, lookahead bias, and backtest overfitting, the codebase enforces a frozen **Phase 3.5** research specification: a strict 6-trading-day calendar purge, quarantined out-of-sample validation (`2022–2023`), a hard-locked final test set (`2024`, disabled by default), 5 overlapping unrebalanced cohorts, and multiple-testing-adjusted statistical inference (`M = 5` pre-specified hypotheses).
 
-> **Empirical Status:** The full end-to-end 2015–2024 WRDS empirical execution is the next step once WRDS credentials are supplied; no synthetic or placeholder backtest results are presented as empirical findings. The original 5-stock academic prototype remains quarantined in [`legacy/`](legacy/) as a frozen historical baseline.
+> **Empirical Status:** Completed end-to-end on real WRDS CRSP/Fama-French data (`2014–2024`, `delisting_unresolved_count = 117`). Under strict `t+1 -> t+6` 5-cohort execution and `M = 5` BH/BY FDR adjustment (`q = 0.05`), **none of the five hypotheses reject the null** in either `2022–2023` or `2024`, and regularized ML models (`LightGBM`, `Ridge`) do not beat transparent factor baselines (`12–1 Momentum`, `5-Factor Heuristic`) or the `Top-500 Cap-Weighted` benchmark. The original 5-stock academic prototype remains quarantined in [`legacy/`](legacy/) as a frozen historical baseline.
 
 ---
 
@@ -40,7 +40,7 @@ To eliminate data snooping, lookahead bias, and backtest overfitting, the codeba
 │       ├── bootstrap.py         # Joint Circular Block Bootstrap (b=5, M=10,000, seed=42)
 │       ├── fdr.py               # M=5 one-sided Newey-West HAC (L=5) + BH & BY FDR adjustments
 │       └── alphalens_adapter.py # Optional Alphalens adapter (run_alphalens=False by default)
-├── tests/                       # 55 unit & integration tests across all 8 test modules
+├── tests/                       # 56 unit & integration tests across all 8 test modules
 └── legacy/                      # Quarantined 5-stock academic baseline (untouched)
 ```
 
@@ -114,9 +114,43 @@ Computed at date $t$ close on the canonical market trading calendar:
 
 ---
 
-## 4. Quickstart, CLI Usage & Verification
+## 4. Empirical Results (2015–2024 WRDS CRSP Top-500)
 
-### 4.1 Environment Setup
+All empirical runs use the frozen Phase 3.5 specification (`q = 5`, 5 overlapping cohorts, `c = 5 bps` linear fee, `50 bps` annualized short borrow drag, `use_market_impact = False`, daily `ff.factors_daily.rf` excess return subtraction).
+
+### 4.1 2015–2021 Development Tuning (4 Expanding Folds: 2018–2021)
+- **Regularized LightGBM (`n_estimators = 12`):** Selected `max_depth = 2`, `num_leaves = 4`, `min_child_samples = 250`, `learning_rate = 0.05`, `subsample = 0.8`, `colsample_bytree = 0.8` with mean OOS daily Spearman IC = **`0.0094`** (`0.0090`, `0.0317`, `-0.0040`, `0.0010` across folds 1–4).
+- **Ridge Regression (`alpha = 100.0`):** Mean OOS daily Spearman IC = **`0.0057`** (`-0.0193`, `0.0296`, `0.0016`, `0.0107` across folds 1–4).
+
+### 4.2 2022–2023 Quarantined Validation (`2022-01-03` to `2023-12-29`, `505` trading days)
+
+| Strategy / Benchmark | Mean IC | ICIR | Net Ann. Return | Excess Sharpe | Max DD | Turnover | BH Adj. p (Reject) |
+|:---|---:|---:|---:|---:|---:|---:|:---|
+| `H_1` (12–1 Momentum L/S) | `0.0183` | `0.0754` | `2.19%` | `-0.0821` | `14.53%` | `7.49x` | `0.6051` (`False`) |
+| `H_2` (5-Factor Heuristic L/S) | `0.0151` | `0.0473` | `2.69%` | `-0.0316` | `16.52%` | `9.04x` | `0.6051` (`False`) |
+| `H_3` (Ridge L/S) | `-0.0043` | `-0.0143` | `-1.23%` | `-0.2785` | `19.31%` | `10.62x` | `0.6051` (`False`) |
+| `H_4` (LightGBM L/S) | `-0.0076` | `-0.0282` | `-2.61%` | `-0.3779` | `19.63%` | `13.30x` | `0.6051` (`False`) |
+| `lgbm_long_only` (Top Quintile) | `-0.0076` | `-0.0282` | `-0.32%` | `-0.0922` | `40.17%` | `9.43x` | `0.6051` (`False`, `H_5 = -3.43%`) |
+| `Top-500 Cap-Weighted` | — | — | `3.11%` | `-0.0043` | `25.01%` | — | — |
+
+### 4.3 2024 Untouched Final Test (`2024-01-02` to `2024-12-20`, `250` trading days)
+
+| Strategy / Benchmark | Mean IC | ICIR | Net Ann. Return | Spread Sharpe | Excess Sharpe | Max DD | Turnover | Cost Drag | BH Adj. p (Reject) |
+|:---|---:|---:|---:|---:|---:|---:|---:|---:|:---|
+| `H_1` (12–1 Momentum L/S) | `0.0471` | `0.2487` | `11.41%` | `1.4671` | `0.8190` | `4.31%` | `7.29x` | `97.5 bps` | `0.2553` (`False`) |
+| `H_2` (5-Factor Heuristic L/S) | `0.0160` | `0.0818` | `-0.90%` | `-0.1070` | `-0.7083` | `8.47%` | `9.66x` | `121.2 bps` | `0.6261` (`False`) |
+| `H_3` (Ridge L/S) | `0.0109` | `0.0561` | `-0.65%` | `-0.0839` | `-0.7317` | `8.25%` | `13.49x` | `159.5 bps` | `0.6261` (`False`) |
+| `H_4` (LightGBM L/S) | `0.0098` | `0.0536` | `2.94%` | `0.3950` | `-0.2815` | `6.75%` | `16.34x` | `187.1 bps` | `0.6261` (`False`) |
+| `lgbm_long_only` (Top Quintile) | `0.0098` | `0.0536` | `22.51%` | `1.1241` | `0.8724` | `13.43%` | `13.29x` | `132.9 bps` | `0.6261` (`False`, `H_5 = -3.48%`) |
+| `Top-500 Cap-Weighted` | — | — | `26.00%` | `1.9925` | `1.6062` | `8.90%` | — | — | — |
+
+**Key Empirical Finding:** This is a transparent **null and benchmark-outperformance finding**. Among the top 500 most liquid US equities using strictly 5 trailing price/volume/beta features and realistic `t+1 -> t+6` 5-cohort execution costs, higher-turnover ML signals (`13.30x–16.34x` annualized L/S turnover for LightGBM vs. `7.29x–7.49x` for Momentum) did not extract statistically significant net alpha (`0/5` FDR rejections in both `2022–2023` and `2024`), and `LightGBM Long-Only` trailed the `Top-500 Cap-Weighted` benchmark (`-3.43%`/yr in `2022–2023`, `-3.48%`/yr in `2024`). Even in `2024`, where `12–1 Momentum` (`H_1`) reached `11.41%` net spread return with positive 95% bootstrap IC CI (`[0.0040, 0.0845]`), its one-sided HAC test (`t = 1.635`, nominal `p = 0.0511`) did not survive `M = 5` BH (`0.2553`) or BY (`0.5830`) adjustment.
+
+---
+
+## 5. Quickstart, CLI Usage & Verification
+
+### 5.1 Environment Setup
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
@@ -124,13 +158,13 @@ pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-### 4.2 Run the Automated Test Suite
-All 55 unit and integration tests across the 8 test modules pass (`55/55`):
+### 5.2 Run the Automated Test Suite
+All 56 unit and integration tests across the 8 test modules pass (`56/56`):
 ```bash
 python3 -m unittest discover -s tests -v
 ```
 
-### 4.3 Run the Pipeline CLI (`main.py`)
+### 5.3 Run the Pipeline CLI (`main.py`)
 By default, `--run-final-test` is `False` so the 2024 test set remains untouched during development and validation:
 ```bash
 # Default: 2015–2021 dev tuning + 2022–2023 quarantined validation (2024 locked)
@@ -146,7 +180,7 @@ python main.py --data data/raw --output reports/ --run-final-test
 
 Key CLI sensitivity flags: `--delisting-sensitivity {shumway,-100%,0%}`, `--quantiles {5,10}`, `--fee-bps {5,10,15}`, `--borrow-bps {50,100,300}`, `--bootstrap-block {5,10,21}`, `--use-market-impact` (default off).
 
-### 4.4 Programmatic Usage
+### 5.4 Programmatic Usage
 ```python
 from src.pipeline import PipelineConfig, SystematicTradingPipeline
 
