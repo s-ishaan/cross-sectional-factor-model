@@ -7,7 +7,7 @@ never overlap validation features or returns. Also provides the frozen Phase 3.5
 regime splitter:
     - Development/Tuning: 2015-01-01 to 2021-12-31 (4 expanding folds: 2018-2021)
     - Quarantined Validation: 2022-01-01 to 2023-12-31
-    - Untouched Final Test: 2024-01-02 to 2024-12-20
+    - Held-Out Final Test: 2024-01-02 to 2024-12-20
 """
 
 from __future__ import annotations
@@ -162,7 +162,7 @@ class ResearchScheduleSplitter:
         - Development/Tuning: 2015-01-01 .. 2021-12-31
           (4 expanding folds validating calendar years 2018, 2019, 2020, 2021)
         - Quarantined Validation: 2022-01-01 .. 2023-12-31
-        - Untouched Final Test: 2024-01-02 .. 2024-12-20
+        - Held-Out Final Test: 2024-01-02 .. 2024-12-20
     """
 
     DEV_START: str = "2015-01-01"
@@ -287,7 +287,7 @@ class ResearchScheduleSplitter:
         )
 
     def get_final_test_split(self, df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
-        """Return (train_idx, test_idx) for final untouched evaluation on 2024-01-02..2024-12-20."""
+        """Return (train_idx, test_idx) for final held-out evaluation on 2024-01-02..2024-12-20."""
         return self._build_purged_split(
             df,
             train_start=self.dev_start,

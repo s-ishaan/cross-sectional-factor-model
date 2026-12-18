@@ -11,7 +11,7 @@ Implements the Phase 3.5 portfolio simulation engine:
       10 & 15 bps sensitivity) where Turnover_t = 0.5 * sum(|delta_w|).
     - Short borrow drag: sum_{w < 0} (b / 252) * |w| (= 0.5 * (b / 252) for
       Option B steady state; 0 for Long-Only).
-    - Almgren-Chriss market impact & ADV participation guards strictly gated
+    - Square-root market impact & ADV participation guards strictly gated
       behind use_market_impact=False (disabled by default).
 """
 
@@ -26,11 +26,11 @@ import pandas as pd
 
 
 class TransactionCostModel:
-    """Linear fee, short borrow drag, and optional Almgren-Chriss market impact model."""
+    """Linear fee, short borrow drag, and optional square-root market impact model."""
 
     DEFAULT_FEE_RATE: float = 5e-4          # c = 5 bps linear fee (Cost = 2c * Turnover)
     DEFAULT_BORROW_RATE: float = 0.0050     # b = 50 bps annualized borrow rate
-    DEFAULT_IMPACT_COEFF: float = 0.10      # Optional Almgren-Chriss eta (gated)
+    DEFAULT_IMPACT_COEFF: float = 0.10      # Optional square-root impact eta (gated)
     DEFAULT_AUM: float = 100_000_000.0      # Optional AUM for gated impact/ADV checks
     DEFAULT_MAX_PARTICIPATION: float = 0.015  # Optional 1.5% ADV guard (gated)
     TRADING_DAYS_PER_YEAR: int = 252
@@ -78,7 +78,7 @@ class TransactionCostModel:
         daily_volatility: Optional[np.ndarray | pd.Series],
         adv: Optional[np.ndarray | pd.Series],
     ) -> float:
-        """Compute optional Almgren-Chriss impact when use_market_impact=True; else 0.0."""
+        """Square-root impact, sum_i |dw_i| * eta * sigma_i * sqrt(|dw_i| * AUM / ADV_i), as a fraction of NAV; 0.0 if disabled."""
         if (
             not self.use_market_impact
             or self.impact_coeff == 0.0
@@ -102,7 +102,9 @@ class TransactionCostModel:
             return 0.0
 
         participation = (abs_dw[valid] * self.aum) / adv_arr[valid]
-        impact_terms = self.impact_coeff * sigma[valid] * np.sqrt(participation)
+        # Square-root impact: the price moves by eta * sigma * sqrt(Q / ADV) against the trade,
+        # paid on the traded notional |dw| * AUM, so the cost as a fraction of NAV is |dw| times that.
+        impact_terms = abs_dw[valid] * self.impact_coeff * sigma[valid] * np.sqrt(participation)
         return float(np.sum(impact_terms))
 
     def compute_borrow_cost(

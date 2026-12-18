@@ -11,8 +11,12 @@ from __future__ import annotations
 
 from typing import Any, Optional, Sequence, Union
 
+import logging
+
 import numpy as np
 import pandas as pd
+
+logger = logging.getLogger(__name__)
 
 
 class CircularBlockBootstrap:
@@ -136,7 +140,16 @@ class CircularBlockBootstrap:
         ic_cols: list[str] = []
         ic_arr: Optional[np.ndarray] = None
         if ic_df is not None:
-            ic_frame = self._normalize_frame(ic_df, "ic_df").reindex(joint_dates)
+            ic_full = self._normalize_frame(ic_df, "ic_df")
+            n_dropped = int((~ic_full.index.isin(joint_dates)).sum())
+            if n_dropped:
+                logger.info(
+                    "Bootstrap: %d IC dates have no matching return date and are excluded "
+                    "(e.g. %s). Bootstrap mean IC will differ from the full-sample mean IC.",
+                    n_dropped,
+                    ", ".join(str(d.date()) for d in ic_full.index[~ic_full.index.isin(joint_dates)][:3]),
+                )
+            ic_frame = ic_full.reindex(joint_dates)
             ic_cols = list(ic_frame.columns)
             ic_arr = ic_frame.to_numpy(dtype="float64")
 

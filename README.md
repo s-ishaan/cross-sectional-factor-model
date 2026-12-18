@@ -7,7 +7,7 @@ This repository implements an institutional-grade quantitative equity research p
 > **Research Question:** On a **Point-in-Time CRSP Top-500 US Common-Equity Universe** (`2014–2024`), do constrained **LightGBM** and **Ridge Regression** models outperform a standalone **12–1 Momentum** signal, an **Aligned 5-Factor Heuristic**, or the **Top-500 Cap-Weighted Universe** under strict `t+1 -> t+6` 5-cohort execution and multiple-testing control?
 
 **Key Empirical Takeaways (Honest Null & Benchmark-Outperformance Finding):**
-- **Neither LightGBM nor Ridge beat standalone 12–1 Momentum out of sample:** In both quarantined validation (`2022–2023`) and the untouched final test (`2024`), higher-turnover ML signals (`13.30x–16.34x` annualized L/S turnover for LightGBM vs. `7.29x–7.49x` for Momentum) generated lower net Sharpe ratios (`-0.3779` and `-0.2815` Excess Sharpe vs. `-0.0821` and `0.8190` for Momentum).
+- **Neither LightGBM nor Ridge had higher net returns than standalone 12–1 Momentum out of sample:** In both quarantined validation (`2022–2023`) and the held-out final test (`2024`), higher-turnover ML signals (`13.30x–16.34x` annualized L/S turnover for LightGBM vs. `7.29x–7.49x` for Momentum) generated lower net Sharpe ratios (`-0.3779` and `-0.2815` Excess Sharpe vs. `-0.0821` and `0.8190` for Momentum).
 - **Zero strategies survive multiple-testing FDR control (`M = 5`):** Across all five pre-specified hypotheses (`H_1`–`H_5`), neither Benjamini-Hochberg (`q = 0.05`) nor Benjamini-Yekutieli adjusted one-sided Newey-West HAC (`L = 5`) p-values reject the null in `2022–2023` or `2024`. Even in `2024`, where `12–1 Momentum` (`H_1`) achieved `11.41%` annualized net spread return (`Spread Sharpe = 1.4671`) and a strictly positive 95% bootstrap IC CI (`[0.0040, 0.0845]`), its nominal one-sided p-value (`0.0511`) became `0.2553` (BH) and `0.5830` (BY).
 - **Long-only ML trailed the Cap-Weighted benchmark:** `LightGBM Long-Only` (top quintile, `0 bps` short borrow) trailed the `Top-500 Cap-Weighted` benchmark by `-3.43%/yr` in `2022–2023` (`-0.32%` vs. `3.11%`) and `-3.48%/yr` in `2024` (`22.51%` vs. `26.00%`).
 
@@ -38,7 +38,7 @@ Raw trailing windows are computed on the continuous `2014–2024` delisting-adju
 | `beta_252d` | **Market-Model Beta** (rolling OLS slope vs. `crsp.dsi.vwretd`) | $[t-251, t]$ | $K \ge 200$ paired |
 | `turnover_21d` | Mean share turnover $\text{vol} / (\text{shrout} \times 1000)$ | $[t-20, t]$ | $K \ge 18$ |
 
-On each active PIT date $t$, features are cross-sectionally MAD-winsorized ($\text{median}_t \pm 5 \times 1.4826 \times \text{MAD}_t$, falling back to 1%/99% quantiles only if $\text{MAD}_t = 0$), cross-sectionally z-scored, and median-imputed (`z = 0.0`) with binary `*_missing` indicator flags.
+On each active PIT date $t$, features are cross-sectionally MAD-winsorized ($\text{median}_t \pm 5 \times 1.4826 \times \text{MAD}_t$, falling back to 1%/99% quantiles only if $\text{MAD}_t = 0$), cross-sectionally z-scored, and mean-imputed (`z = 0.0`, the cross-sectional mean) with binary `*_missing` indicator flags.
 
 ### 2.3 Continuous Targets, 6-Day Calendar Purge & Research Schedule (`src/validation/`)
 - **Non-Anticipatory Target:** Signal at close $t$ → enter at close $t+1$ → exit at close $t+6$:
@@ -47,7 +47,7 @@ On each active PIT date $t$, features are cross-sectionally MAD-winsorized ($\te
 - **Strict 6-Trading-Day Purge:** `PurgedWalkForwardCV` and `ResearchScheduleSplitter` enforce $t_{\text{train}} \le T_{\text{val}} - 7$ on the canonical market calendar across three regimes:
   - **Development / Tuning (`2015-01-01` to `2021-12-31`):** 4 expanding folds validating `2018`, `2019`, `2020`, `2021`
   - **Quarantined Validation (`2022-01-01` to `2023-12-31`):** Frozen-model evaluation
-  - **Untouched Final Test (`2024-01-02` to `2024-12-20`):** Terminal signal date `2024-12-20` (allowing 6 trading days through `2024-12-31`), locked by default (`--run-final-test` defaults to `False`)
+  - **Held-Out Final Test (`2024-01-02` to `2024-12-20`):** Terminal signal date `2024-12-20` (allowing 6 trading days through `2024-12-31`), locked by default (`--run-final-test` defaults to `False`)
 
 ### 2.4 Models, Benchmarks & 5-Cohort Execution (`src/models/`, `src/portfolio/`)
 - **Models & Benchmarks:** Constrained `LightGBM` (`max_depth` $\in \{2,3,4\}$, `num_leaves` $\le 2^{\text{depth}}$, `min_child_samples` $\in \{250,500,1000\}$, `learning_rate` $\in \{0.01,0.03,0.05\}$, L2 early stopping at `50` rounds, leaf concentration diagnostics), `Ridge` ($\alpha \in \{0.01, 0.1, 1, 10, 100, 1000\}$), `Standalone 12–1 Momentum`, `Aligned 5-Factor Heuristic` ($z(\text{mom}_{\text{12-1}}) - z(\text{rev}_{\text{1m}}) - z(\text{vol}_{\text{63d}}) - z(\text{beta}_{\text{252d}}) - z(\text{turnover}_{\text{21d}})$), and `Top-500 Cap-Weighted Universe` ($t-1$ cap weights).
@@ -82,7 +82,7 @@ On each active PIT date $t$, features are cross-sectionally MAD-winsorized ($\te
 - **2022–2023 HAC & FDR Details (`BY Adj. p = 1.0000` for all 5):** `H_1` (`t = 0.2818`, nominal `p = 0.3890`), `H_2` (`t = 0.2617`, `p = 0.3968`), `H_3` (`t = -0.1224`, `p = 0.5487`), `H_4` (`t = -0.2667`, `p = 0.6051`), `H_5` (`t = -0.2448`, `p = 0.5967`).
 - **2022–2023 Circular Block Bootstrap (`b = 5`, 95% CIs):** All five hypotheses span zero across mean daily return, spread Sharpe (`H_1`: `[-1.0786, 1.5492]`, `H_4`: `[-1.4915, 1.1073]`), and bootstrap IC (`H_1`: `[-0.0196, 0.0558]`, `H_4`: `[-0.0481, 0.0348]`).
 
-### 3.3 2024 Untouched Final Test (`2024-01-02` to `2024-12-20`, `n_days = 250`)
+### 3.3 2024 Held-Out Final Test (`2024-01-02` to `2024-12-20`, `n_days = 250`)
 
 #### Performance & `M = 5` Multiple-Testing Control (Newey-West HAC `L = 5`, BH `q = 0.05`, BY)
 
@@ -110,10 +110,20 @@ On each active PIT date $t$, features are cross-sectionally MAD-winsorized ($\te
 
 **Methodological Footnotes:**
 1. **Spread Sharpe vs. Excess Sharpe:** `Spread Sharpe` is annualized `mean / std * sqrt(252)` on the portfolio/active spread without subtracting `rf` (zero-cost long-short spread assumption); `Excess Sharpe` subtracts daily `ff.factors_daily.rf`, which applies directly to long-only portfolios and dollar-neutral spreads funded against zero-interest collateral.
-2. **IC Date Alignment:** Standalone Spearman IC (`n_valid_dates = 501` in `2022–2023`, `246` in `2024`) drops trailing boundary signal dates whose 6-day target extends past the period cutoff; joint Circular Block Bootstrap aligns daily ICs against realized portfolio dates (`n_obs = 505` in `2022–2023` with bootstrap IC `0.0185` / `-0.0070`; `n_obs = 250` in `2024` with bootstrap IC `0.0441` / `0.0084`), causing small boundary-alignment differences.
+2. **IC Date Alignment:** Standalone Spearman IC (`n_valid_dates = 501` in `2022–2023`, `246` in `2024`) is dated by signal date; the joint Circular Block Bootstrap aligns daily ICs to realized portfolio return dates, so the first two signal dates of each period, which have no matching return date, are excluded from the bootstrap (`n_obs = 505` in `2022–2023` with bootstrap IC `0.0185` / `-0.0070`; `n_obs = 250` in `2024` with bootstrap IC `0.0441` / `0.0084`), causing small boundary-alignment differences.
 3. **Long-Only vs. Active Spread:** `lgbm_long_only` shares `H_4` LightGBM prediction ICs; `H_5` (`lgbm_long_only` minus `Top-500 Cap-Weighted`) is evaluated as a benchmark-relative active spread without subtracting `rf` twice.
 
 ---
+
+### 3.4 Known Limitations
+
+- **No direct ML-versus-Momentum test.** `H_1`–`H_4` each test one strategy against zero, so "lower net returns than Momentum" is descriptive; the paired difference was not part of the pre-specified family.
+- **2024 has been evaluated more than once.** Settings were frozen before the first 2024 evaluation; the period was later rerun to build sensitivity tables, which are descriptive and post-hoc.
+- **Validation overlaps 2024 by six return days.** The last 2022–2023 positions are held through `2024-01-09`. Model training is unaffected (6-day purge).
+- **Development IC is optimistic.** Early stopping and setting selection use the same fold.
+- **Quantile ties.** Twelve depth-2 trees give few distinct scores, so reported results break boundary ties by `permno`. `--tie-break split` gives tied stocks equal fractional weights; it is not used in the results above.
+- **`H_5` is not a pure selection test.** It compares an equal-weighted, cost-paying portfolio with a cap-weighted index, so size tilt and costs are included.
+- **Market impact.** `--use-market-impact` crashed in the version that produced these results; it was fixed afterwards and was not used for any reported number.
 
 ## 4. Repository Structure, Legacy Progression & Reproducibility
 
@@ -121,7 +131,8 @@ On each active PIT date $t$, features are cross-sectionally MAD-winsorized ($\te
 ```text
 .
 ├── main.py                      # CLI runner (--run-final-test, --use-market-impact, --run-alphalens default False)
-├── requirements.txt             # Pinned Python dependencies
+├── requirements.txt             # Minimum Python dependency versions
+├── requirements-lock.txt        # Exact versions the tests were run with
 ├── src/
 │   ├── pipeline.py              # SystematicTradingPipeline orchestrator & artifact serialization
 │   ├── data/
@@ -129,7 +140,7 @@ On each active PIT date $t$, features are cross-sectionally MAD-winsorized ($\te
 │   │   ├── universe.py          # Point-in-Time CRSP Top-500 universe engine (PointInTimeUniverse)
 │   │   └── delisting.py         # Strict Shumway delisting engine & UNRESOLVED audit log
 │   ├── features/
-│   │   └── engine.py            # 5-factor engine, MAD winsorization, Z-scoring & median imputation
+│   │   └── engine.py            # 5-factor engine, MAD winsorization, Z-scoring & mean (z = 0) imputation
 │   ├── validation/
 │   │   ├── target.py            # Continuous t+1 -> t+6 compounded targets & delisting cash settlement
 │   │   └── splitters.py         # PurgedWalkForwardCV (6-day purge) & ResearchScheduleSplitter
@@ -144,7 +155,7 @@ On each active PIT date $t$, features are cross-sectionally MAD-winsorized ($\te
 │       ├── bootstrap.py         # Joint Circular Block Bootstrap (b=5/10/21, M=10,000, seed=42)
 │       ├── fdr.py               # M=5 one-sided Newey-West HAC (L=5) + BH & BY FDR adjustments
 │       └── alphalens_adapter.py # Optional Alphalens diagnostics (run_alphalens=False by default)
-├── tests/                       # 56 synthetic unit & integration tests across 8 test modules
+├── tests/                       # 75 synthetic unit & integration tests across 9 test modules
 └── legacy/                      # Frozen 5-stock academic prototype (see legacy/README_LEGACY.md)
 ```
 
@@ -168,11 +179,11 @@ python3 main.py --data data/raw --output reports/
 export WRDS_USERNAME="your_wrds_username"
 python3 main.py --wrds --output reports/
 
-# Unlock one-shot 2024 final test evaluation (disabled by default)
+# Unlock the held-out 2024 final test evaluation (disabled by default)
 python3 main.py --data data/raw --output reports/final_test_2024 --run-final-test
 ```
 
-Supported CLI options (`python3 main.py --help`): `--data` (`data/raw`), `--wrds` (`False`), `--start-date` (`2014-01-01`), `--end-date` (`2024-12-31`), `--output` (`reports/`), `--delisting-sensitivity {shumway,-100%,0%,pessimistic,optimistic}` (`shumway`), `--quantiles` (`5`), `--fee-bps` (`5.0`), `--borrow-bps` (`50.0`), `--use-market-impact` (`False`), `--aum` (`100000000.0`), `--liquidity-mode {ignore,warn,cap}` (`ignore`), `--bootstrap-block` (`5`), `--bootstrap-reps` (`10000`), `--seed` (`42`), `--run-final-test` (`False`), `--run-alphalens` (`False`), `--quiet` (`False`).
+Supported CLI options (`python3 main.py --help`): `--data` (`data/raw`), `--wrds` (`False`), `--start-date` (`2014-01-01`), `--end-date` (`2024-12-31`), `--output` (`reports/`), `--delisting-sensitivity {shumway,-100%,0%,pessimistic,optimistic}` (`shumway`), `--quantiles` (`5`), `--fee-bps` (`5.0`), `--borrow-bps` (`50.0`), `--use-market-impact` (`False`), `--aum` (`100000000.0`), `--liquidity-mode {ignore,warn,cap}` (`ignore`), `--bootstrap-block` (`5`), `--bootstrap-reps` (`10000`), `--seed` (`42`), `--run-final-test` (`False`), `--run-alphalens` (`False`), `--force-reload` (`False`, re-query WRDS instead of using cached files), `--tie-break {permno,split}` (`permno`), `--quiet` (`False`).
 
 ### 4.5 Programmatic Usage
 ```python

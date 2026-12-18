@@ -98,6 +98,10 @@ def _step_up_fdr(
     m = len(p_arr)
     if m == 0:
         return np.array([], dtype="float64"), np.array([], dtype=bool)
+    if np.any(np.isnan(p_arr)):
+        # A hypothesis with no usable test (e.g. a constant series, HAC SE = 0) still counts
+        # in the family M but can never be rejected: treat it conservatively as p = 1.
+        p_arr = np.where(np.isnan(p_arr), 1.0, p_arr)
     if np.any(~np.isfinite(p_arr)) or np.any((p_arr < 0.0) | (p_arr > 1.0)):
         raise ValueError("All p-values must be finite and in [0.0, 1.0].")
 

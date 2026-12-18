@@ -12,8 +12,26 @@ import os
 from pathlib import Path
 from typing import Optional, Sequence
 
+import logging
+
 import pandas as pd
 import wrds
+
+logger = logging.getLogger(__name__)
+
+
+def _read_cached(file_path: Path) -> pd.DataFrame:
+    """Read a cached parquet and say so, so a stale cache is never used silently."""
+    df = pd.read_parquet(file_path)
+    span = ""
+    if "date" in df.columns and len(df):
+        dates = pd.to_datetime(df["date"])
+        span = f", {dates.min().date()} to {dates.max().date()}"
+    logger.warning(
+        "Using cached %s (%d rows%s). Pass force_reload=True (CLI: --force-reload) to re-query WRDS.",
+        file_path.name, len(df), span,
+    )
+    return df
 
 
 class WRDSFetcher:
@@ -59,7 +77,7 @@ class WRDSFetcher:
         """
         file_path = self.output_dir / "crsp_stocknames.parquet"
         if file_path.exists() and not force_reload:
-            return pd.read_parquet(file_path)
+            return _read_cached(file_path)
 
         query = """
             SELECT 
@@ -109,7 +127,7 @@ class WRDSFetcher:
         """
         file_path = self.output_dir / "crsp_dsedelist.parquet"
         if file_path.exists() and not force_reload:
-            return pd.read_parquet(file_path)
+            return _read_cached(file_path)
 
         query = f"""
             SELECT 
@@ -156,7 +174,7 @@ class WRDSFetcher:
         """
         file_path = self.output_dir / "crsp_dsi.parquet"
         if file_path.exists() and not force_reload:
-            return pd.read_parquet(file_path)
+            return _read_cached(file_path)
 
         query = f"""
             SELECT 
@@ -200,7 +218,7 @@ class WRDSFetcher:
         """
         file_path = self.output_dir / "ff_factors_daily.parquet"
         if file_path.exists() and not force_reload:
-            return pd.read_parquet(file_path)
+            return _read_cached(file_path)
 
         query = f"""
             SELECT
@@ -245,7 +263,7 @@ class WRDSFetcher:
         """
         file_path = self.output_dir / "crsp_dsf.parquet"
         if file_path.exists() and not force_reload:
-            return pd.read_parquet(file_path)
+            return _read_cached(file_path)
 
         db = self._get_connection()
         try:

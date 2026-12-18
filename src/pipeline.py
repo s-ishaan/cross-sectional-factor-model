@@ -6,14 +6,14 @@ Binds all Phase 3.5 subsystems into a reproducible, leak-free research engine:
        `crsp.dsi.vwretd`, `ff.factors_daily.rf`), strict Shumway delisting adjustment
        with UNRESOLVED audit logging, and Point-in-Time CRSP Top-500 universe selection.
     2. Calendar-aligned 5-factor feature engineering (`mom_12_1`, `rev_1m`, `vol_63d`,
-       `beta_252d`, `turnover_21d`), daily MAD winsorization, Z-scoring, and median
+       `beta_252d`, `turnover_21d`), daily MAD winsorization, Z-scoring, and mean
        (`z=0`) imputation with missingness indicators.
     3. Continuous calendar-aligned forward targets (`t+1` close -> `t+6` close) with
        mid-horizon delisting cash settlement.
     4. Strict 6-trading-day purged regime schedule:
        - Development/Tuning: 2015-2021 (4 expanding folds validating 2018-2021)
        - Quarantined Validation: 2022-2023
-       - Untouched Final Test: 2024-01-02 to 2024-12-20 (locked by default)
+       - Held-Out Final Test: 2024-01-02 to 2024-12-20 (locked by default)
     5. Model & benchmark suite: Constrained LightGBM, Tuned Ridge, Standalone 12-1
        Momentum, Aligned 5-Factor Heuristic, and Top-500 Cap-Weighted Universe.
     6. 5-overlapping-cohort Option B L/S & Long-Only simulation (`use_market_impact=False`).
@@ -111,6 +111,7 @@ class PipelineConfig:
 
     # Portfolio & execution friction
     num_quantiles: int = 5
+    tie_break: str = "permno"
     n_cohorts: int = 5
     fee_rate: float = 5e-4
     borrow_rate: float = 0.0050
@@ -151,12 +152,43 @@ class PipelineConfig:
             raise ValueError("purge_days must be >= 0.")
         if self.num_quantiles < 2:
             raise ValueError("num_quantiles must be >= 2.")
+        if self.tie_break not in ("permno", "split"):
+            raise ValueError("tie_break must be 'permno' or 'split'.")
         if self.n_cohorts < 1:
             raise ValueError("n_cohorts must be >= 1.")
         if self.aum <= 0.0:
             raise ValueError("aum must be strictly positive.")
         if self.target_size < 1:
             raise ValueError("target_size must be >= 1.")
+
+
+def _run_metadata() -> dict[str, Any]:
+    """Package versions, git commit and time of the run, saved with every result."""
+    import datetime
+    import importlib.metadata as md
+    import platform
+    import subprocess
+
+    versions = {}
+    for pkg in ("numpy", "pandas", "scipy", "scikit-learn", "lightgbm", "pyarrow", "statsmodels"):
+        try:
+            versions[pkg] = md.version(pkg)
+        except md.PackageNotFoundError:
+            versions[pkg] = None
+    commit, dirty = None, None
+    try:
+        root = Path(__file__).resolve().parent.parent
+        commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, timeout=10).stdout.strip() or None
+        dirty = bool(subprocess.run(["git", "status", "--porcelain"], cwd=root, capture_output=True, text=True, timeout=10).stdout.strip())
+    except Exception:
+        pass
+    return {
+        "utc_time": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "python": platform.python_version(),
+        "packages": versions,
+        "git_commit": commit,
+        "git_uncommitted_changes": dirty,
+    }
 
 
 def _to_json_safe(obj: Any) -> Any:
@@ -537,6 +569,7 @@ class SystematicTradingPipeline:
         allocator = QuantilePortfolioAllocator(
             num_quantiles=self.config.num_quantiles,
             mode=mode,
+            tie_break=self.config.tie_break,
         )
         weights_panel = allocator.allocate(exec_signals)
 
@@ -556,11 +589,14 @@ class SystematicTradingPipeline:
             liquidity_mode=self.config.liquidity_mode,
             trading_days_per_year=self.config.trading_days_per_year,
         )
+        daily_vol, adv = (None, None)
+        if self.config.use_market_impact:
+            daily_vol, adv = self._impact_inputs(returns_panel)
         sim_out = simulator.run(
             weights=weights_panel,
             returns=returns_panel,
-            daily_volatility=market_panel if (self.config.use_market_impact and "vol_63d" in market_panel.columns) else None,
-            adv=None,
+            daily_volatility=daily_vol,
+            adv=adv,
             weight_col="weight",
             return_col="ret_adj",
         )
@@ -592,6 +628,21 @@ class SystematicTradingPipeline:
             "realized_net_returns": realized_net,
             "realized_gross_returns": realized_gross,
         }
+
+    @staticmethod
+    def _impact_inputs(history_panel: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """Daily return volatility (63 days) and dollar ADV (21 days), both known before the trade.
+
+        Both are lagged one day, so the impact charged on day t uses only data through t-1.
+        """
+        ret = pd.to_numeric(history_panel["ret_adj"], errors="coerce").astype("float64").unstack("permno").sort_index()
+        dollar_vol = (
+            pd.to_numeric(history_panel["prc"], errors="coerce").abs()
+            * pd.to_numeric(history_panel["vol"], errors="coerce")
+        ).astype("float64").unstack("permno").reindex(index=ret.index, columns=ret.columns)
+        daily_vol = ret.rolling(63, min_periods=50).std(ddof=1).shift(1)
+        adv = dollar_vol.rolling(21, min_periods=15).mean().shift(1)
+        return daily_vol, adv
 
     @staticmethod
     def _compute_pit_cap_weighted_returns(
@@ -761,7 +812,10 @@ class SystematicTradingPipeline:
                     "n_clean_observations": int(len(factor_data)),
                 }
             except Exception as exc:
-                logger.warning("Optional Alphalens evaluation skipped for %s: %s", regime_name, exc)
+                logger.warning(
+                    "Optional Alphalens evaluation skipped for %s: %s", regime_name, exc, exc_info=True
+                )
+                alphalens_summary = {"error": f"{type(exc).__name__}: {exc}"}
 
         return {
             "regime": regime_name,
@@ -826,26 +880,13 @@ class SystematicTradingPipeline:
                 "ridge_dev_mean_ic": results["tuning"]["ridge"]["best_ic_summary"]["mean_ic"],
                 "ridge_dev_fold_metrics": results["tuning"]["ridge"]["best_ic_summary"].get("fold_metrics"),
             },
+            "run_metadata": _run_metadata(),
             "validation": {
                 "start_date": val_res["start_date"],
                 "end_date": val_res["end_date"],
                 "fdr_table": val_res["fdr_table"],
                 "bootstrap": val_res["bootstrap"]["summary_table"],
-                "ic_summaries": {
-                    k: {
-                        m: v[m]
-                        for m in ("mean_ic", "std_ic", "icir", "positive_ic_ratio", "n_valid_dates")
-                    }
-                    for k, v in val_res["ic_summaries"].items()
-                },
-                "cap_weighted_net": val_res["cap_weighted_benchmark"]["attribution"]["net"],
-                "strategy_net": {
-                    k: v["attribution"]["net"] for k, v in val_res["strategies"].items()
-                },
-                "strategy_cost_decomposition": {
-                    k: v["attribution"]["cost_decomposition"]
-                    for k, v in val_res["strategies"].items()
-                },
+                **self._regime_detail(val_res),
             },
             "final_test": (
                 {
@@ -854,6 +895,7 @@ class SystematicTradingPipeline:
                     "end_date": results["final_test"]["end_date"],
                     "fdr_table": results["final_test"]["fdr_table"],
                     "bootstrap": results["final_test"]["bootstrap"]["summary_table"],
+                    **self._regime_detail(results["final_test"]),
                 }
                 if results.get("final_test_executed")
                 else {"status": "LOCKED (run_final_test=False)"}
@@ -866,6 +908,23 @@ class SystematicTradingPipeline:
         artifacts["metrics_summary"] = metrics_path
 
         return artifacts
+
+    @staticmethod
+    def _regime_detail(res: dict[str, Any]) -> dict[str, Any]:
+        """IC, net attribution (incl. drawdown, turnover, cost) and benchmark for one regime."""
+        return {
+            "ic_summaries": {
+                k: {m: v[m] for m in ("mean_ic", "std_ic", "icir", "positive_ic_ratio", "n_valid_dates")}
+                for k, v in res["ic_summaries"].items()
+            },
+            "cap_weighted_net": res["cap_weighted_benchmark"]["attribution"]["net"],
+            "strategy_net": {k: v["attribution"]["net"] for k, v in res["strategies"].items()},
+            "strategy_cost_decomposition": {
+                k: v["attribution"]["cost_decomposition"] for k, v in res["strategies"].items()
+            },
+            "hypothesis_daily_returns": res.get("hypothesis_series"),
+            "daily_ic": {k: v.get("daily_ic") for k, v in res["ic_summaries"].items()},
+        }
 
     def format_tear_sheet(self, results: dict[str, Any]) -> str:
         """Render an ASCII summary report covering tuning, quarantined val, and FDR."""
@@ -1022,7 +1081,7 @@ class SystematicTradingPipeline:
             "final_test_executed": False,
         }
 
-        # Untouched Final Test (2024-01-02 to 2024-12-20) - strictly gated by run_final_test
+        # Held-Out Final Test (2024-01-02 to 2024-12-20) - strictly gated by run_final_test
         if self.config.run_final_test:
             logger.info("[Step 6/7] UNLOCKED: Evaluating frozen models on 2024 final test set...")
             t_train_idx, t_test_idx = splitter.get_final_test_split(target_panel)

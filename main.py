@@ -126,6 +126,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Unlock evaluation on the 2024 final test set (locked by default).",
     )
     parser.add_argument(
+        "--force-reload",
+        action="store_true",
+        help="With --wrds, re-query WRDS even if cached parquet files exist.",
+    )
+    parser.add_argument(
+        "--tie-break",
+        choices=("permno", "split"),
+        default="permno",
+        help="Quantile boundary ties: 'permno' (as reported) or 'split' (equal fractional weights).",
+    )
+    parser.add_argument(
         "--run-alphalens",
         action="store_true",
         help="Run optional Alphalens diagnostics (disabled by default).",
@@ -160,6 +171,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             data_path=Path(args.data),
             use_wrds=bool(args.wrds),
             wrds_username=args.wrds_username,
+            force_reload=bool(args.force_reload),
+            tie_break=args.tie_break,
             start_date=args.start_date,
             end_date=args.end_date,
             output_dir=Path(args.output),

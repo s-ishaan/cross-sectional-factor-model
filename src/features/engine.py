@@ -11,7 +11,7 @@ at date t close on the actual market trading calendar:
 
 Applies daily cross-sectional MAD winsorization (median +/- 5 * 1.4826 * MAD_t,
 with 1%/99% quantile fallback only when MAD_t == 0), cross-sectional z-scoring,
-and median imputation (z = 0) with binary missingness indicator columns.
+and mean imputation (z = 0, the cross-sectional mean) with binary missingness indicator columns.
 """
 
 from __future__ import annotations
@@ -482,7 +482,7 @@ class CrossSectionalFeatureEngine:
         """Apply point-in-time cross-sectional Z-score standardization per date.
 
         Produces `<col>_z` columns (with missing observations imputed to cross-sectional
-        median z = 0.0 when impute_missing=True) and binary `<col>_missing` indicators
+        z = 0.0, the cross-sectional mean, when impute_missing=True) and binary `<col>_missing` indicators
         (0.0/1.0) reflecting missingness in the input factor column prior to imputation.
         """
         min_obs = self.min_constituents if min_constituents is None else int(min_constituents)

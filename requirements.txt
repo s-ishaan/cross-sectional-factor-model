@@ -1,10 +1,11 @@
 # Core Quantitative Research & Signal Engine Dependencies
+# Minimum versions. For the exact versions tested, install requirements-lock.txt.
 wrds>=3.1.6
 pandas>=2.0.0
 numpy>=1.24.0
 scipy>=1.10.0
 scikit-learn>=1.2.0
-lightgbm>=4.0.0
+lightgbm>=4.7.0  # fit(eval_X=...) is rejected by 4.6 and earlier
 pyarrow>=12.0.0
 alphalens-reloaded>=0.4.3
 matplotlib>=3.7.0

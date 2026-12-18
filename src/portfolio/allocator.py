@@ -22,6 +22,7 @@ class QuantilePortfolioAllocator:
 
     VALID_MODES: tuple[str, ...] = ("long_short", "long_only")
     VALID_SCHEMES: tuple[str, ...] = ("equal",)
+    VALID_TIE_BREAKS: tuple[str, ...] = ("permno", "split")
 
     def __init__(
         self,
@@ -32,6 +33,7 @@ class QuantilePortfolioAllocator:
         weighting_scheme: str = "equal",
         signal_col: Optional[str] = None,
         gross_leverage: float = 1.0,
+        tie_break: str = "permno",
     ) -> None:
         """Initialize the quantile portfolio allocator.
 
@@ -46,6 +48,12 @@ class QuantilePortfolioAllocator:
             signal_col: Explicit prediction column name. When None, selects
                 'predicted_rank' if present, falling back to 'pred'.
             gross_leverage: Total gross exposure sum(|w_t|) (default: 1.0).
+            tie_break: How stocks with equal scores at a quantile boundary are treated.
+                'permno' (default, used for all reported results): ties are broken by
+                row order, i.e. by permno. 'split': every stock in a tied group gets the
+                same fractional share of the leg, so identifiers never decide a position.
+                With no ties both rules give identical weights; if every score on a day
+                is equal, 'split' nets each stock to zero.
         """
         if num_quantiles < 2:
             raise ValueError("num_quantiles must be >= 2.")
@@ -70,6 +78,8 @@ class QuantilePortfolioAllocator:
             )
         if gross_leverage <= 0.0:
             raise ValueError("gross_leverage must be strictly positive.")
+        if tie_break not in self.VALID_TIE_BREAKS:
+            raise ValueError(f"tie_break must be one of {self.VALID_TIE_BREAKS}; got '{tie_break}'.")
 
         self.num_quantiles = int(num_quantiles)
         self.top_quantile = resolved_top
@@ -78,6 +88,7 @@ class QuantilePortfolioAllocator:
         self.weighting_scheme = weighting_scheme
         self.signal_col = signal_col
         self.gross_leverage = float(gross_leverage)
+        self.tie_break = tie_break
 
     @staticmethod
     def _normalize_panel(df: pd.DataFrame) -> tuple[pd.DataFrame, bool]:
@@ -141,9 +152,51 @@ class QuantilePortfolioAllocator:
         bins = pd.qcut(ranked, q=num_quantiles, labels=False).astype("float64")
         return bins.reindex(series.index)
 
+    def _bucket_shares(self, signal_cs: pd.Series, bucket: int) -> pd.Series:
+        """Share of each stock's tied rank positions that fall in `bucket` (tie_break='split').
+
+        Rank positions 1..n are binned exactly as pd.qcut bins rank(method='first'). A group of
+        m tied stocks occupies m consecutive positions; each member gets (positions of the group
+        inside the bucket) / m. Without ties this is 0 or 1, matching the 'permno' rule.
+        """
+        valid = signal_cs.dropna()
+        n = len(valid)
+        shares = pd.Series(0.0, index=signal_cs.index, dtype="float64")
+        if n < self.num_quantiles:
+            return shares
+        bins = pd.qcut(pd.Series(np.arange(1, n + 1, dtype="float64")), q=self.num_quantiles, labels=False).to_numpy()
+        in_bucket = (bins == bucket).astype("float64")
+        order = np.argsort(valid.to_numpy(), kind="mergesort")
+        sorted_vals = valid.to_numpy()[order]
+        out = np.empty(n, dtype="float64")
+        start = 0
+        while start < n:
+            end = start
+            while end + 1 < n and sorted_vals[end + 1] == sorted_vals[start]:
+                end += 1
+            out[order[start : end + 1]] = in_bucket[start : end + 1].mean()
+            start = end + 1
+        shares.loc[valid.index] = out
+        return shares
+
+    def _compute_split_weights(self, signal_cs: pd.Series) -> pd.Series:
+        long_share = self._bucket_shares(signal_cs, self.top_quantile)
+        weights = pd.Series(0.0, index=signal_cs.index, dtype="float64")
+        if long_share.sum() <= 0.0:
+            return weights
+        if self.mode == "long_only":
+            return self.gross_leverage * long_share / long_share.sum()
+        short_share = self._bucket_shares(signal_cs, self.bottom_quantile)
+        if short_share.sum() <= 0.0:
+            return weights
+        leg = 0.5 * self.gross_leverage
+        return leg * long_share / long_share.sum() - leg * short_share / short_share.sum()
+
     def _compute_date_weights(
         self, signal_cs: pd.Series, quantile_cs: pd.Series
     ) -> pd.Series:
+        if self.tie_break == "split":
+            return self._compute_split_weights(signal_cs)
         weights = pd.Series(0.0, index=signal_cs.index, dtype="float64")
         long_mask = (quantile_cs == self.top_quantile) & signal_cs.notna()
         n_long = int(long_mask.sum())
