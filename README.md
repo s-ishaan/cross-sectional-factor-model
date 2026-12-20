@@ -125,6 +125,10 @@ On each active PIT date $t$, features are cross-sectionally MAD-winsorized ($\te
 - **`H_5` is not a pure selection test.** It compares an equal-weighted, cost-paying portfolio with a cap-weighted index, so size tilt and costs are included.
 - **Market impact.** `--use-market-impact` crashed in the version that produced these results; it was fixed afterwards and was not used for any reported number.
 
+### 3.5 Version 2 (`--profile v2`)
+
+Version 2 applies the fixes in §3.4: a primary two-sided paired test of LightGBM minus Momentum (`H_6`), equal split of quantile ties, no holdings that run past a period's end, early stopping on a purged slice of training data, no entry on a delisting day, an equal-weighted `H_5` benchmark, and descriptive Fama–French 3 + momentum attribution. These choices were made after reviewing the 2015–2024 results, so the only clean test of version 2 is **2025**, run once. See `PREREGISTRATION_V2.md`. `--profile v1` (the default) reproduces every number above.
+
 ## 4. Repository Structure, Legacy Progression & Reproducibility
 
 ### 4.1 Codebase Layout
@@ -133,6 +137,7 @@ On each active PIT date $t$, features are cross-sectionally MAD-winsorized ($\te
 ├── main.py                      # CLI runner (--run-final-test, --use-market-impact, --run-alphalens default False)
 ├── requirements.txt             # Minimum Python dependency versions
 ├── requirements-lock.txt        # Exact versions the tests were run with
+├── PREREGISTRATION_V2.md        # Decisions fixed before the 2025 test
 ├── src/
 │   ├── pipeline.py              # SystematicTradingPipeline orchestrator & artifact serialization
 │   ├── data/
@@ -155,7 +160,7 @@ On each active PIT date $t$, features are cross-sectionally MAD-winsorized ($\te
 │       ├── bootstrap.py         # Joint Circular Block Bootstrap (b=5/10/21, M=10,000, seed=42)
 │       ├── fdr.py               # M=5 one-sided Newey-West HAC (L=5) + BH & BY FDR adjustments
 │       └── alphalens_adapter.py # Optional Alphalens diagnostics (run_alphalens=False by default)
-├── tests/                       # 75 synthetic unit & integration tests across 9 test modules
+├── tests/                       # 100 synthetic unit & integration tests across 10 test modules
 └── legacy/                      # Frozen 5-stock academic prototype (see legacy/README_LEGACY.md)
 ```
 

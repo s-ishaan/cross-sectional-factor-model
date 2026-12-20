@@ -101,6 +101,8 @@ class WalkForwardModelEngine:
         target_col: str = DEFAULT_TARGET_COL,
         dropna_features: Optional[bool] = None,
         early_stopping_rounds: Optional[int] = 50,
+        early_stopping_holdout_days: Optional[int] = None,
+        holdout_purge_days: int = 6,
     ) -> None:
         """Initialize the walk-forward ML engine.
 
@@ -142,6 +144,8 @@ class WalkForwardModelEngine:
         self.target_col = target_col
         self.dropna_features = dropna_features
         self.early_stopping_rounds = early_stopping_rounds
+        self.early_stopping_holdout_days = early_stopping_holdout_days
+        self.holdout_purge_days = int(holdout_purge_days)
 
         self.fold_models_: list[BaseEstimator] = []
         self.feature_cols_: list[str] = []
@@ -229,11 +233,23 @@ class WalkForwardModelEngine:
 
             fold_model = clone(self.estimator)
             if isinstance(fold_model, lgb.LGBMRegressor) and self.early_stopping_rounds is not None:
+                X_fit, y_fit, X_stop, y_stop = X_train, y_train, X_val, y_val
+                if self.early_stopping_holdout_days:
+                    # Stop on the last H training dates (purged from the rest), never on the scored fold.
+                    t_dates = train_slice.index.get_level_values("date")
+                    u = pd.DatetimeIndex(np.sort(t_dates.unique()))
+                    H, P = int(self.early_stopping_holdout_days), self.holdout_purge_days
+                    if len(u) <= H + P + 1:
+                        raise ValueError(f"Fold {fold_num}: too few training dates for a {H}-day early-stopping slice.")
+                    fit_mask = np.asarray(t_dates <= u[len(u) - H - P - 1])
+                    stop_mask = np.asarray(t_dates >= u[len(u) - H])
+                    X_fit, y_fit = X_train[fit_mask], y_train[fit_mask]
+                    X_stop, y_stop = X_train[stop_mask], y_train[stop_mask]
                 fold_model.fit(
-                    X_train,
-                    y_train,
-                    eval_X=X_val,
-                    eval_y=y_val,
+                    X_fit,
+                    y_fit,
+                    eval_X=X_stop,
+                    eval_y=y_stop,
                     eval_metric="l2",
                     callbacks=[
                         lgb.early_stopping(
@@ -400,6 +416,7 @@ class ConstrainedLightGBMTuner:
         learning_rate_grid: Sequence[float] = DEFAULT_LEARNING_RATES,
         n_estimators: int = 1000,
         early_stopping_rounds: int = 50,
+        early_stopping_holdout_days: Optional[int] = None,
         subsample: float = 0.8,
         subsample_freq: int = 1,
         colsample_bytree: float = 0.8,
@@ -428,6 +445,7 @@ class ConstrainedLightGBMTuner:
         self.learning_rate_grid = tuple(float(lr) for lr in learning_rate_grid)
         self.n_estimators = int(n_estimators)
         self.early_stopping_rounds = int(early_stopping_rounds)
+        self.early_stopping_holdout_days = early_stopping_holdout_days
         self.subsample = float(subsample)
         self.subsample_freq = int(subsample_freq)
         self.colsample_bytree = float(colsample_bytree)
@@ -505,6 +523,7 @@ class ConstrainedLightGBMTuner:
                 feature_cols=self.feature_cols,
                 target_col=self.target_col,
                 early_stopping_rounds=self.early_stopping_rounds,
+                early_stopping_holdout_days=self.early_stopping_holdout_days,
             )
             oof = engine.fit_predict(df)
             ic_summary = engine.evaluate_ic(oof)

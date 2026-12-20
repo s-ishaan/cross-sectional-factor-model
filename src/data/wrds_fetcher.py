@@ -15,7 +15,6 @@ from typing import Optional, Sequence
 import logging
 
 import pandas as pd
-import wrds
 
 logger = logging.getLogger(__name__)
 
@@ -60,8 +59,10 @@ class WRDSFetcher:
             or os.environ.get("WRDS_USER")
         )
 
-    def _get_connection(self) -> wrds.Connection:
-        """Establish an authenticated connection to WRDS."""
+    def _get_connection(self) -> "wrds.Connection":
+        """Establish an authenticated connection to WRDS (imported lazily, so tests need no wrds)."""
+        import wrds
+
         if self.username:
             return wrds.Connection(wrds_username=self.username)
         return wrds.Connection()
@@ -239,6 +240,33 @@ class WRDSFetcher:
         df.to_parquet(file_path, index=False)
         return df
 
+    def fetch_factor_returns(
+        self,
+        start_date: str = DEFAULT_START_DATE,
+        end_date: str = DEFAULT_END_DATE,
+        force_reload: bool = False,
+    ) -> pd.DataFrame:
+        """Daily Fama-French 3 factors plus momentum (mktrf, smb, hml, umd) from ff.factors_daily."""
+        file_path = self.output_dir / "ff_carhart_daily.parquet"
+        if file_path.exists() and not force_reload:
+            return _read_cached(file_path)
+        query = f"""
+            SELECT date, mktrf, smb, hml, umd
+            FROM ff.factors_daily
+            WHERE date >= '{start_date}' AND date <= '{end_date}'
+            ORDER BY date;
+        """
+        db = self._get_connection()
+        try:
+            df = db.raw_sql(query, date_cols=["date"])
+        finally:
+            db.close()
+        df["date"] = pd.to_datetime(df["date"]).astype("datetime64[ns]")
+        for c in ("mktrf", "smb", "hml", "umd"):
+            df[c] = pd.to_numeric(df[c], errors="coerce").astype("float64")
+        df.to_parquet(file_path, index=False)
+        return df
+
     def fetch_dsf(
         self,
         start_date: str = DEFAULT_START_DATE,
@@ -332,7 +360,13 @@ class WRDSFetcher:
         dsi = self.fetch_dsi(start_date=start_date, end_date=end_date, force_reload=force_reload)
         ff_factors = self.fetch_ff_factors(start_date=start_date, end_date=end_date, force_reload=force_reload)
         dsf = self.fetch_dsf(start_date=start_date, end_date=end_date, force_reload=force_reload)
+        try:
+            factors = self.fetch_factor_returns(start_date=start_date, end_date=end_date, force_reload=force_reload)
+        except Exception as exc:  # factors are only needed for descriptive attribution
+            logger.warning("Factor returns not downloaded (%s); factor attribution will be skipped.", exc)
+            factors = None
         return {
+            "factors": factors,
             "stocknames": stocknames,
             "dsedelist": dsedelist,
             "dsi": dsi,

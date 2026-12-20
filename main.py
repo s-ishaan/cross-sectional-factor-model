@@ -44,13 +44,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--start-date",
         type=str,
-        default="2014-01-01",
+        default=None,
         help="WRDS query start date (YYYY-MM-DD).",
     )
     parser.add_argument(
         "--end-date",
         type=str,
-        default="2024-12-31",
+        default=None,
         help="WRDS query end date (YYYY-MM-DD).",
     )
     parser.add_argument(
@@ -126,6 +126,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Unlock evaluation on the 2024 final test set (locked by default).",
     )
     parser.add_argument(
+        "--profile",
+        choices=("v1", "v2"),
+        default="v1",
+        help="v1 (default) reproduces the published results; v2 applies the review fixes and tests 2025.",
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Allow replacing results already in the output folder.",
+    )
+    parser.add_argument(
+        "--wrds-cache-dir",
+        type=str,
+        default=None,
+        help="Folder for downloaded WRDS files (default data/raw). Use a new folder for new date ranges.",
+    )
+    parser.add_argument(
         "--force-reload",
         action="store_true",
         help="With --wrds, re-query WRDS even if cached parquet files exist.",
@@ -133,7 +150,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--tie-break",
         choices=("permno", "split"),
-        default="permno",
+        default=None,
         help="Quantile boundary ties: 'permno' (as reported) or 'split' (equal fractional weights).",
     )
     parser.add_argument(
@@ -167,7 +184,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     logger = logging.getLogger("main")
 
     try:
-        config = PipelineConfig(
+        kw = dict(
             data_path=Path(args.data),
             use_wrds=bool(args.wrds),
             wrds_username=args.wrds_username,
@@ -190,7 +207,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             run_final_test=bool(args.run_final_test),
             run_alphalens=bool(args.run_alphalens),
             print_report=not bool(args.quiet),
+            overwrite=bool(args.overwrite),
+            wrds_cache_dir=args.wrds_cache_dir,
         )
+        config = PipelineConfig.for_profile(args.profile, **{k: v for k, v in kw.items() if v is not None})
         pipeline = SystematicTradingPipeline(config=config)
         pipeline.run()
         return 0

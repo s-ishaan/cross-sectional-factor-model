@@ -461,13 +461,24 @@ class CrossSectionalFeatureEngine:
         if panel.empty or not cols:
             return self._restore_format(panel, was_multiindex)
 
+        dates = panel.index.get_level_values("date")
         for col in cols:
             numeric = pd.to_numeric(panel[col], errors="coerce").astype("float64")
-            panel[col] = (
-                numeric.groupby(level="date", sort=False)
-                .transform(self._winsorize_mad_series, lq=lq, uq=uq)
-                .astype("float64")
-            )
+            # Vectorised: per-date median and MAD, then one clip. Dates with MAD == 0 fall back
+            # to the per-date quantile rule exactly as in _winsorize_mad_series.
+            med = numeric.groupby(dates, sort=False).transform("median")
+            mad = (numeric - med).abs().groupby(dates, sort=False).transform("median")
+            half = self.mad_k * self.mad_scale * mad
+            ok = np.isfinite(mad.to_numpy()) & (mad.to_numpy() > 0.0)
+            out = numeric.clip(lower=(med - half).where(ok), upper=(med + half).where(ok))
+            fallback_dates = pd.Index(dates[~ok & numeric.notna().to_numpy()]).unique()
+            if len(fallback_dates):
+                rows = dates.isin(fallback_dates)
+                out[rows] = (
+                    numeric[rows].groupby(dates[rows], sort=False)
+                    .transform(self._winsorize_mad_series, lq=lq, uq=uq)
+                )
+            panel[col] = out.astype("float64")
 
         return self._restore_format(panel, was_multiindex)
 

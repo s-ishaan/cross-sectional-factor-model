@@ -185,9 +185,16 @@ class ResearchScheduleSplitter:
         test_end: str = TEST_END,
         purge_days: int = DEFAULT_PURGE_DAYS,
         calendar_dates: Optional[Sequence[pd.Timestamp]] = None,
+        label_span: int = 0,
     ) -> None:
+        """label_span > 0 drops evaluation signal dates whose label (and portfolio holding)
+        would end after the window: a signal at t is kept only if t + label_span <= window end
+        on the trading calendar. Use execution_lag + holding_period (= 6). 0 keeps every date."""
         if purge_days < 0:
             raise ValueError("purge_days must be >= 0.")
+        if label_span < 0:
+            raise ValueError("label_span must be >= 0.")
+        self.label_span = int(label_span)
         self.dev_start = pd.Timestamp(dev_start)
         self.dev_end = pd.Timestamp(dev_end)
         self.dev_val_years = tuple(int(y) for y in dev_val_years)
@@ -225,6 +232,11 @@ class ResearchScheduleSplitter:
         panel_dates = pd.DatetimeIndex(np.sort(row_dates.unique()))
 
         val_dates = panel_dates[(panel_dates >= val_start) & (panel_dates <= val_end)]
+        if self.label_span > 0 and not val_dates.empty:
+            cal_in_window = cal_dates[cal_dates <= val_end]
+            end_pos = len(cal_in_window) - 1
+            pos = {d: i for i, d in enumerate(cal_dates)}
+            val_dates = pd.DatetimeIndex([d for d in val_dates if pos[d] + self.label_span <= end_pos])
         if val_dates.empty:
             raise ValueError(
                 f"No validation dates found in window [{val_start.date()}, {val_end.date()}]."

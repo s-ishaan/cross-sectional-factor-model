@@ -232,7 +232,7 @@ class TestAuditFixes(unittest.TestCase):
         a = cli_main.parse_args(["--data", "x", "--force-reload", "--tie-break", "split"])
         self.assertTrue(a.force_reload)
         self.assertEqual(a.tie_break, "split")
-        self.assertEqual(cli_main.parse_args(["--data", "x"]).tie_break, "permno")
+        self.assertIsNone(cli_main.parse_args(["--data", "x"]).tie_break)  # the profile decides
 
 
 if __name__ == "__main__":
