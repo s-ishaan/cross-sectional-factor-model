@@ -59,6 +59,6 @@ now compares LightGBM long-only with the **equal-weighted** universe.
 
 ## Fill in before committing
 
-- Date of this commit: ____
-- Have you looked at any 2025 returns of these stocks, or of momentum, in any form? ____
-- Anything you would change after seeing 2025 will go in a version 3, not here. Initials: ____
+- Date of this commit: 12/20/2026
+- Have you looked at any 2025 returns of these stocks, or of momentum, in any form? No
+- Anything you would change after seeing 2025 will go in a version 3, not here. Initials: IS
