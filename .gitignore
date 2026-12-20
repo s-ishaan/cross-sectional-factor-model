@@ -42,3 +42,9 @@ reports/
 .env.*
 *.pem
 *.key
+
+# Private interview prep handbook & generated assets
+docs/interview_prep/
+Claude outputs/
+interview_bible_runs/
+interview_bible/
