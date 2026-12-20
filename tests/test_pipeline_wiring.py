@@ -23,7 +23,9 @@ from src.evaluation.fdr import MultipleTestingEvaluator, benjamini_hochberg
 from src.models.walk_forward import ConstrainedLightGBMTuner, RidgeTuner
 from src.pipeline import PipelineConfig, SystematicTradingPipeline
 from src.portfolio import QuantilePortfolioAllocator
-from tests.test_pipeline import TestSystematicTradingPipeline as _Bundle
+from tests import test_pipeline as _tp  # module import: avoids collecting its TestCase twice
+
+_build_synthetic_wrds_bundle = _tp.TestSystematicTradingPipeline._build_synthetic_wrds_bundle
 
 FEATURES = ("mom_12_1", "rev_1m", "vol_63d", "beta_252d", "turnover_21d")
 
@@ -40,7 +42,7 @@ def _small_config(**kw) -> PipelineConfig:
 
 
 def _bundle() -> dict[str, pd.DataFrame]:
-    b = _Bundle._build_synthetic_wrds_bundle(n_permnos=20, seed=11)
+    b = _build_synthetic_wrds_bundle(n_permnos=20, seed=11)
     dsf = b["dsf"].copy()
     # One stock trades 1,000x the usual volume from 2019: a turnover outlier that winsorising must clip.
     hot = (dsf["permno"] == 10005) & (dsf["date"] >= pd.Timestamp("2019-01-01"))
@@ -179,7 +181,7 @@ class TestAuditFixes(unittest.TestCase):
         np.testing.assert_allclose(adj, [0.03, 1.0, 0.06])
 
     def test_market_impact_runs_and_uses_only_past_data(self) -> None:
-        raw = _Bundle._build_synthetic_wrds_bundle(n_permnos=15, seed=3)
+        raw = _build_synthetic_wrds_bundle(n_permnos=15, seed=3)
         res = SystematicTradingPipeline(_small_config(target_size=15, use_market_impact=True, run_final_test=False)).run(raw_data=raw)
         impact = res["validation"]["strategies"]["H_4"]["simulation"]["daily_summary"]["impact_cost"]
         self.assertGreater(float(impact.sum()), 0.0)
@@ -205,7 +207,7 @@ class TestAuditFixes(unittest.TestCase):
         self.assertAlmostEqual(m.compute_market_impact(2 * dw, sig, adv), 2 ** 1.5 * expect, places=15)
 
     def test_saved_summary_has_2024_detail_and_run_metadata(self) -> None:
-        raw = _Bundle._build_synthetic_wrds_bundle(n_permnos=15, seed=5)
+        raw = _build_synthetic_wrds_bundle(n_permnos=15, seed=5)
         with tempfile.TemporaryDirectory() as tmp:
             SystematicTradingPipeline(_small_config(target_size=15, save_artifacts=True, output_dir=Path(tmp))).run(raw_data=raw)
             js = json.loads((Path(tmp) / "metrics_summary.json").read_text())

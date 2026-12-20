@@ -20,7 +20,9 @@ from src.features.engine import CrossSectionalFeatureEngine
 from src.models.walk_forward import WalkForwardModelEngine
 from src.pipeline import PROFILES, PipelineConfig, SystematicTradingPipeline
 from src.validation.splitters import ResearchScheduleSplitter
-from tests.test_pipeline import TestSystematicTradingPipeline as _Bundle
+from tests import test_pipeline as _tp  # module import: avoids collecting its TestCase twice
+
+_build_synthetic_wrds_bundle = _tp.TestSystematicTradingPipeline._build_synthetic_wrds_bundle
 
 SMALL = dict(
     data_path=None, target_size=20, min_history_days=240,
@@ -133,7 +135,7 @@ class TestAttribution(unittest.TestCase):
 class TestV2Pipeline(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.raw = _Bundle._build_synthetic_wrds_bundle(n_permnos=20, seed=4)
+        cls.raw = _build_synthetic_wrds_bundle(n_permnos=20, seed=4)
         cls.raw["factors"] = _factors(pd.DatetimeIndex(cls.raw["dsi"]["date"]))
         cfg = PipelineConfig.for_profile("v2", **SMALL, **V2_ON_SYNTHETIC)
         cls.res = SystematicTradingPipeline(cfg).run(raw_data=cls.raw)
@@ -193,14 +195,14 @@ class TestEngineering(unittest.TestCase):
                 SystematicTradingPipeline(PipelineConfig(**{**SMALL, "save_artifacts": True, "output_dir": tmp})).run(raw_data={})
 
     def test_tuning_checkpoint_is_written(self) -> None:
-        raw = _Bundle._build_synthetic_wrds_bundle(n_permnos=15, seed=8)
+        raw = _build_synthetic_wrds_bundle(n_permnos=15, seed=8)
         with tempfile.TemporaryDirectory() as tmp:
             SystematicTradingPipeline(PipelineConfig(**{**SMALL, "target_size": 15, "run_final_test": False, "save_artifacts": True, "output_dir": tmp})).run(raw_data=raw)
             self.assertTrue((Path(tmp) / "checkpoint" / "tuning.json").exists())
             self.assertTrue((Path(tmp) / "checkpoint" / "lgbm_tuning_results.csv").exists())
 
     def test_duplicate_stock_rows_are_reported(self) -> None:
-        raw = _Bundle._build_synthetic_wrds_bundle(n_permnos=10, seed=2)
+        raw = _build_synthetic_wrds_bundle(n_permnos=10, seed=2)
         raw["dsf"] = pd.concat([raw["dsf"], raw["dsf"].iloc[:3]])
         with self.assertLogs("src.pipeline", level="WARNING") as log:
             chk = SystematicTradingPipeline(PipelineConfig(**{**SMALL, "target_size": 10})).ingest_and_adjust(raw_data=raw)["input_checks"]
@@ -208,7 +210,7 @@ class TestEngineering(unittest.TestCase):
         self.assertIn("3 duplicated", "".join(log.output))
 
     def test_thin_days_are_reported(self) -> None:
-        raw = _Bundle._build_synthetic_wrds_bundle(n_permnos=10, seed=2)
+        raw = _build_synthetic_wrds_bundle(n_permnos=10, seed=2)
         d = raw["dsf"]
         day = d["date"].unique()[100]
         raw["dsf"] = d[~((d["date"] == day) & (d["permno"] != d["permno"].min()))]

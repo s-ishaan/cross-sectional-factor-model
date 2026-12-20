@@ -112,7 +112,9 @@ class TestSystematicTradingPipeline(unittest.TestCase):
 
         # Missing stocknames -> must raise ValueError (no silent fallback)
         no_names = {k: v for k, v in bundle.items() if k != "stocknames"}
-        pipe = SystematicTradingPipeline(PipelineConfig(data_path=None, print_report=False))
+        pipe = SystematicTradingPipeline(
+            PipelineConfig(data_path=None, print_report=False, save_artifacts=False)
+        )
         with self.assertRaises(ValueError):
             pipe.run(raw_data=no_names)
 
@@ -257,9 +259,13 @@ class TestSystematicTradingPipeline(unittest.TestCase):
             mock_fetch.assert_called_once()
             self.assertTrue((out_dir / "metrics_summary.json").exists())
 
-        with self.assertLogs("main", level="ERROR"):
-            err_code = cli_main.main(["--data", "/nonexistent/path/missing_dir", "--quiet"])
+        with tempfile.TemporaryDirectory() as tmp_out:
+            with self.assertLogs("main", level="ERROR") as log:
+                err_code = cli_main.main(
+                    ["--data", "/nonexistent/path/missing_dir", "--output", tmp_out, "--quiet"]
+                )
         self.assertEqual(err_code, 1)
+        self.assertNotIn("FileExistsError", "".join(log.output))  # fails on the data, not the output folder
 
     def test_warmup_history_zero_missingness_and_reconstitution_exit_returns(self) -> None:
         # Construct 2014-2016 data with 6 stocks:

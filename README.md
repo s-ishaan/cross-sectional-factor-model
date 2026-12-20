@@ -160,7 +160,7 @@ Version 2 applies the fixes in §3.4: a primary two-sided paired test of LightGB
 │       ├── bootstrap.py         # Joint Circular Block Bootstrap (b=5/10/21, M=10,000, seed=42)
 │       ├── fdr.py               # M=5 one-sided Newey-West HAC (L=5) + BH & BY FDR adjustments
 │       └── alphalens_adapter.py # Optional Alphalens diagnostics (run_alphalens=False by default)
-├── tests/                       # 100 synthetic unit & integration tests across 10 test modules
+├── tests/                       # 90 synthetic unit & integration tests across 10 test modules
 └── legacy/                      # Frozen 5-stock academic prototype (see legacy/README_LEGACY.md)
 ```
 
