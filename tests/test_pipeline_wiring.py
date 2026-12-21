@@ -230,6 +230,49 @@ class TestAuditFixes(unittest.TestCase):
                     self.skipTest("cache file name differs; covered by manual check")
             self.assertIn("2015-06-30", "".join(log.output))
 
+    def test_fetch_all_logs_in_to_wrds_once(self) -> None:
+        import sys
+        import types
+
+        opened: list[object] = []
+        queries: list[str] = []
+
+        class FakeConnection:
+            def __init__(self, **kw):
+                opened.append(self)
+                self.closed = 0
+
+            def raw_sql(self, query, date_cols=None):
+                queries.append(query)
+                cols = {
+                    "date": pd.to_datetime(["2024-01-02", "2024-01-03"]), "permno": [1, 1], "namedt": pd.Timestamp("2000-01-01"),
+                    "nameenddt": pd.Timestamp("2030-01-01"), "dlstdt": pd.Timestamp("2024-01-03"),
+                }
+                return pd.DataFrame({k: v for k, v in cols.items()} | {c: [0.0, 0.0] for c in (
+                    "rf", "mktrf", "smb", "hml", "umd", "vwretd", "ret", "retx", "prc", "vol", "shrout",
+                    "dlret", "dlstcd", "shrcd", "exchcd", "siccd", "cfacpr", "cfacshr")})
+
+            def close(self):
+                self.closed += 1
+
+        fake = types.SimpleNamespace(Connection=FakeConnection)
+        saved = sys.modules.get("wrds")
+        sys.modules["wrds"] = fake  # swap only this entry; patch.dict would unload pandas internals
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                try:
+                    WRDSFetcher(output_dir=tmp).fetch_all(start_date="2024-01-01", end_date="2024-01-05")
+                except Exception:
+                    pass  # the fake tables are minimal; only the number of logins matters here
+        finally:
+            if saved is None:
+                sys.modules.pop("wrds", None)
+            else:
+                sys.modules["wrds"] = saved
+        self.assertGreaterEqual(len(queries), 2, "at least two tables must be queried over the one connection")
+        self.assertEqual(len(opened), 1, "fetch_all should open exactly one WRDS connection")
+        self.assertEqual(opened[0].closed, 1)
+
     def test_cli_passes_new_flags(self) -> None:
         a = cli_main.parse_args(["--data", "x", "--force-reload", "--tie-break", "split"])
         self.assertTrue(a.force_reload)

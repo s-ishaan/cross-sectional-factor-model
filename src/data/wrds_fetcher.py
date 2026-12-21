@@ -60,12 +60,23 @@ class WRDSFetcher:
         )
 
     def _get_connection(self) -> "wrds.Connection":
-        """Establish an authenticated connection to WRDS (imported lazily, so tests need no wrds)."""
+        """Return a WRDS connection (wrds is imported lazily, so tests need no wrds).
+
+        Inside fetch_all one connection is shared by every table, so you log in once.
+        """
+        if getattr(self, "_shared", None) is not None:
+            return self._shared
         import wrds
 
-        if self.username:
-            return wrds.Connection(wrds_username=self.username)
-        return wrds.Connection()
+        db = wrds.Connection(wrds_username=self.username) if self.username else wrds.Connection()
+        if getattr(self, "_sharing", False):
+            self._shared = db
+        return db
+
+    def _close(self, db: "wrds.Connection") -> None:
+        """Close a connection unless it is the one shared by fetch_all."""
+        if db is not getattr(self, "_shared", None):
+            db.close()
 
     def fetch_stocknames(self, force_reload: bool = False) -> pd.DataFrame:
         """Extract crsp.stocknames metadata table.
@@ -101,7 +112,7 @@ class WRDSFetcher:
         try:
             df = db.raw_sql(query, date_cols=["namedt", "nameenddt"])
         finally:
-            db.close()
+            self._close(db)
 
         df["permno"] = df["permno"].astype("int64")
         df["shrcd"] = pd.to_numeric(df["shrcd"], errors="coerce")
@@ -147,7 +158,7 @@ class WRDSFetcher:
         try:
             df = db.raw_sql(query, date_cols=["dlstdt", "dlpdt"])
         finally:
-            db.close()
+            self._close(db)
 
         df["permno"] = df["permno"].astype("int64")
         df["dlstcd"] = pd.to_numeric(df["dlstcd"], errors="coerce")
@@ -192,7 +203,7 @@ class WRDSFetcher:
         try:
             df = db.raw_sql(query, date_cols=["date"])
         finally:
-            db.close()
+            self._close(db)
 
         for col in ["vwretd", "vwretx", "ewretd", "ewretx"]:
             if col in df.columns:
@@ -233,7 +244,7 @@ class WRDSFetcher:
         try:
             df = db.raw_sql(query, date_cols=["date"])
         finally:
-            db.close()
+            self._close(db)
 
         df["date"] = pd.to_datetime(df["date"]).astype("datetime64[ns]")
         df["rf"] = pd.to_numeric(df["rf"], errors="coerce").astype("float64")
@@ -260,7 +271,7 @@ class WRDSFetcher:
         try:
             df = db.raw_sql(query, date_cols=["date"])
         finally:
-            db.close()
+            self._close(db)
         df["date"] = pd.to_datetime(df["date"]).astype("datetime64[ns]")
         for c in ("mktrf", "smb", "hml", "umd"):
             df[c] = pd.to_numeric(df[c], errors="coerce").astype("float64")
@@ -333,7 +344,7 @@ class WRDSFetcher:
             """
             df = db.raw_sql(query, date_cols=["date"])
         finally:
-            db.close()
+            self._close(db)
 
         df["permno"] = df["permno"].astype("int64")
         df["prc"] = pd.to_numeric(df["prc"], errors="coerce")
@@ -354,17 +365,23 @@ class WRDSFetcher:
         force_reload: bool = False,
     ) -> dict[str, pd.DataFrame]:
         """Fetch all required CRSP and Fama-French tables and return as a dict of DataFrames."""
-        print(f"Ingesting CRSP and FF tables from WRDS ({start_date} to {end_date})...")
-        stocknames = self.fetch_stocknames(force_reload=force_reload)
-        dsedelist = self.fetch_dsedelist(start_date=start_date, end_date=end_date, force_reload=force_reload)
-        dsi = self.fetch_dsi(start_date=start_date, end_date=end_date, force_reload=force_reload)
-        ff_factors = self.fetch_ff_factors(start_date=start_date, end_date=end_date, force_reload=force_reload)
-        dsf = self.fetch_dsf(start_date=start_date, end_date=end_date, force_reload=force_reload)
+        self._sharing, self._shared = True, None
         try:
-            factors = self.fetch_factor_returns(start_date=start_date, end_date=end_date, force_reload=force_reload)
-        except Exception as exc:  # factors are only needed for descriptive attribution
-            logger.warning("Factor returns not downloaded (%s); factor attribution will be skipped.", exc)
-            factors = None
+            print(f"Ingesting CRSP and FF tables from WRDS ({start_date} to {end_date})...")
+            stocknames = self.fetch_stocknames(force_reload=force_reload)
+            dsedelist = self.fetch_dsedelist(start_date=start_date, end_date=end_date, force_reload=force_reload)
+            dsi = self.fetch_dsi(start_date=start_date, end_date=end_date, force_reload=force_reload)
+            ff_factors = self.fetch_ff_factors(start_date=start_date, end_date=end_date, force_reload=force_reload)
+            dsf = self.fetch_dsf(start_date=start_date, end_date=end_date, force_reload=force_reload)
+            try:
+                factors = self.fetch_factor_returns(start_date=start_date, end_date=end_date, force_reload=force_reload)
+            except Exception as exc:  # factors are only needed for descriptive attribution
+                logger.warning("Factor returns not downloaded (%s); factor attribution will be skipped.", exc)
+                factors = None
+        finally:
+            if self._shared is not None:
+                self._shared.close()
+            self._sharing, self._shared = False, None
         return {
             "factors": factors,
             "stocknames": stocknames,
