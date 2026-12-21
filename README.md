@@ -129,6 +129,8 @@ On each active PIT date $t$, features are cross-sectionally MAD-winsorized ($\te
 
 Version 2 applies the fixes in §3.4: a primary two-sided paired test of LightGBM minus Momentum (`H_6`), equal split of quantile ties, no holdings that run past a period's end, early stopping on a purged slice of training data, no entry on a delisting day, an equal-weighted `H_5` benchmark, and descriptive Fama–French 3 + momentum attribution. These choices were made after reviewing the 2015–2024 results, so the only clean test of version 2 is **2025**, run once. See `PREREGISTRATION_V2.md`. `--profile v1` (the default) reproduces every number above.
 
+**CRSP data format.** CRSP stopped updating its legacy (SIZ) tables after the December 2024 release, so 2025 exists only in the new CIZ tables (Flat File Format 2.0). Version 2 therefore reads every year from CIZ (`src/data/ciz_fetcher.py`), saved in the same file layout as before; `--crsp-format siz|ciz` overrides this. Version 1 keeps the SIZ tables. The mapping and its check against SIZ on 2014–2024 are in `PREREGISTRATION_V2.md`, Addendum 1. Keep each format in its own `--wrds-cache-dir`; the fetchers refuse a folder holding the other format.
+
 ## 4. Repository Structure, Legacy Progression & Reproducibility
 
 ### 4.1 Codebase Layout

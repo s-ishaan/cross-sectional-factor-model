@@ -37,6 +37,7 @@ from scipy.stats import norm
 
 from src.data.delisting import CRSPDelistingAdjuster
 from src.data.universe import PointInTimeUniverse
+from src.data.ciz_fetcher import CIZWRDSFetcher
 from src.data.wrds_fetcher import WRDSFetcher
 from src.evaluation.alphalens_adapter import AlphalensAdapter
 from src.evaluation.bootstrap import CircularBlockBootstrap
@@ -78,6 +79,10 @@ PROFILES: dict[str, dict[str, Any]] = {
         "end_date": "2025-12-31",
         "test_start": "2025-01-02",
         "test_end": "2025-12-31",
+        # Addendum 1 (2026-12-20, before any 2025 data was downloaded): CRSP stopped
+        # updating the legacy SIZ tables after December 2024, so v2 reads every year
+        # from the CIZ tables. Only the data source changes; see PREREGISTRATION_V2.md.
+        "crsp_format": "ciz",
     },
 }
 
@@ -94,6 +99,7 @@ class PipelineConfig:
     wrds_username: Optional[str] = None
     wrds_cache_dir: Union[str, Path] = "data/raw"
     force_reload: bool = False
+    crsp_format: str = "siz"  # "siz" (legacy, ends Dec 2024) or "ciz" (Flat File Format 2.0)
 
     # Universe construction & delisting
     target_size: int = 500
@@ -196,6 +202,8 @@ class PipelineConfig:
             raise ValueError("num_quantiles must be >= 2.")
         if self.tie_break not in ("permno", "split"):
             raise ValueError("tie_break must be 'permno' or 'split'.")
+        if self.crsp_format not in ("siz", "ciz"):
+            raise ValueError("crsp_format must be 'siz' or 'ciz'.")
         if self.h5_benchmark not in ("cap", "equal"):
             raise ValueError("h5_benchmark must be 'cap' or 'equal'.")
         if self.early_stopping_holdout_days is not None and self.early_stopping_holdout_days < 20:
@@ -384,7 +392,8 @@ class SystematicTradingPipeline:
             else:
                 raise TypeError(f"Unsupported raw_data type: {type(raw_data)}")
         elif self.config.use_wrds:
-            fetcher = WRDSFetcher(
+            fetcher_cls = CIZWRDSFetcher if self.config.crsp_format == "ciz" else WRDSFetcher
+            fetcher = fetcher_cls(
                 output_dir=self.config.wrds_cache_dir,
                 wrds_username=self.config.wrds_username,
             )

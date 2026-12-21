@@ -34,7 +34,13 @@ def _read_cached(file_path: Path) -> pd.DataFrame:
 
 
 class WRDSFetcher:
-    """Connects to WRDS and extracts CRSP daily stock and index datasets."""
+    """Connects to WRDS and extracts CRSP daily stock and index datasets (legacy SIZ tables).
+
+    CRSP stopped updating the SIZ tables after December 2024; for later dates use
+    src.data.ciz_fetcher.CIZWRDSFetcher, which saves the same files from the CIZ tables.
+    """
+
+    CRSP_FORMAT = "siz"
 
     DEFAULT_START_DATE = "2014-01-01"
     DEFAULT_END_DATE = "2024-12-31"
@@ -58,6 +64,12 @@ class WRDSFetcher:
             or os.environ.get("WRDS_USERNAME")
             or os.environ.get("WRDS_USER")
         )
+        marker = self.output_dir / "_crsp_format.json"
+        if self.CRSP_FORMAT == "siz" and marker.exists() and '"ciz"' in marker.read_text():
+            raise ValueError(
+                f"{self.output_dir} holds CRSP CIZ files but SIZ was requested. "
+                "Use a new --wrds-cache-dir for each CRSP format."
+            )
 
     def _get_connection(self) -> "wrds.Connection":
         """Return a WRDS connection (wrds is imported lazily, so tests need no wrds).

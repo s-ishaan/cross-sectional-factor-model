@@ -143,6 +143,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Folder for downloaded WRDS files (default data/raw). Use a new folder for new date ranges.",
     )
     parser.add_argument(
+        "--crsp-format",
+        choices=("siz", "ciz"),
+        default=None,
+        help="CRSP table format for --wrds: siz (legacy, ends Dec 2024; v1 default) or ciz (v2 default).",
+    )
+    parser.add_argument(
         "--force-reload",
         action="store_true",
         help="With --wrds, re-query WRDS even if cached parquet files exist.",
@@ -209,6 +215,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print_report=not bool(args.quiet),
             overwrite=bool(args.overwrite),
             wrds_cache_dir=args.wrds_cache_dir,
+            crsp_format=args.crsp_format,
         )
         config = PipelineConfig.for_profile(args.profile, **{k: v for k, v in kw.items() if v is not None})
         pipeline = SystematicTradingPipeline(config=config)
